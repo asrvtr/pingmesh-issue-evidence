@@ -1,0 +1,27 @@
+[package]
+name = "pingmesh-agent"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+pingmesh-export.workspace = true
+pingmesh-stamp.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["rt", "net", "time", "macros", "sync", "io-util"] }
+socket2 = { version = "0.6", features = ["all"] }
+libc = "0.2"
+rustls = "0.23"
+rustls-pki-types = "1"
+tokio-rustls = "0.26"
+
+[dev-dependencies]
+pingmesh-testkit.workspace = true
+tempfile = "3"
+
+[features]
+# Test-only `run` flags (e.g. a shorter fail-closed timeout). They can only
+# make the Agent stricter; production builds leave this off.
+test-knobs = []

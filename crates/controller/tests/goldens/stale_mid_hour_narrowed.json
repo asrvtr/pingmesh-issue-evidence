@@ -1,0 +1,428 @@
+{
+  "count": 1,
+  "episodes": [
+    {
+      "current": null,
+      "destination": null,
+      "duration_secs": 300,
+      "end": 20400,
+      "flow": null,
+      "id": "stale:sjc@R20160",
+      "kind": "stale",
+      "members": [],
+      "ongoing": false,
+      "pairs": 32,
+      "probe": "sjc",
+      "score": 10,
+      "severity": "stale",
+      "source": null,
+      "start": 20160,
+      "strip": [
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 5,
+          "state": "stale"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        },
+        {
+          "claimed": 0,
+          "state": "healthy"
+        }
+      ],
+      "window_counts": {
+        "quiet": 0,
+        "red": 0,
+        "stale": 5,
+        "unreachable": 0,
+        "yellow": 0
+      },
+      "windows": 5,
+      "worst": 20160
+    }
+  ],
+  "family": "ipv4",
+  "listed": 1,
+  "more": 0,
+  "pairs": 1056,
+  "pairs_read": 32,
+  "protocol": "tcp",
+  "range": "24h",
+  "range_start": 0,
+  "slot_windows": 15,
+  "window_start": 86340,
+  "windows": 1440
+}

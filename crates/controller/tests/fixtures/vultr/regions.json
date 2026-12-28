@@ -1,0 +1,93 @@
+{
+ "regions": [
+  {
+   "id": "ams",
+   "city": "Amsterdam",
+   "country": "NL",
+   "continent": "Europe",
+   "options": [
+    "ddos_protection",
+    "block_storage_storage_opt",
+    "block_storage_high_perf",
+    "load_balancers",
+    "kubernetes"
+   ],
+   "connectivity": [
+    "public_ip",
+    "nat_gateway"
+   ]
+  },
+  {
+   "id": "ewr",
+   "city": "New Jersey",
+   "country": "US",
+   "continent": "North America",
+   "options": [
+    "ddos_protection",
+    "block_storage_high_perf",
+    "block_storage_storage_opt",
+    "load_balancers",
+    "kubernetes"
+   ],
+   "connectivity": [
+    "public_ip",
+    "nat_gateway"
+   ]
+  },
+  {
+   "id": "fra",
+   "city": "Frankfurt",
+   "country": "DE",
+   "continent": "Europe",
+   "options": [
+    "ddos_protection",
+    "block_storage_storage_opt",
+    "load_balancers",
+    "kubernetes"
+   ],
+   "connectivity": [
+    "public_ip",
+    "nat_gateway"
+   ]
+  },
+  {
+   "id": "sao",
+   "city": "S\u00e3o Paulo",
+   "country": "BR",
+   "continent": "South America",
+   "options": [
+    "ddos_protection",
+    "block_storage_storage_opt",
+    "kubernetes"
+   ],
+   "connectivity": [
+    "public_ip",
+    "nat_gateway"
+   ]
+  },
+  {
+   "id": "sea",
+   "city": "Seattle",
+   "country": "US",
+   "continent": "North America",
+   "options": [
+    "ddos_protection",
+    "block_storage_storage_opt",
+    "block_storage_high_perf",
+    "load_balancers",
+    "kubernetes"
+   ],
+   "connectivity": [
+    "public_ip",
+    "nat_gateway"
+   ]
+  }
+ ],
+ "meta": {
+  "total": 5,
+  "links": {
+   "next": "",
+   "prev": ""
+  }
+ }
+}

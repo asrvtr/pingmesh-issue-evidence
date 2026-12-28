@@ -1,0 +1,38 @@
+{
+ "instance": {
+  "id": "d1e2f3a4-0000-4000-8000-000000000001",
+  "os": "Ubuntu 24.04 LTS x64",
+  "ram": 1024,
+  "disk": 25,
+  "main_ip": "0.0.0.0",
+  "vcpu_count": 1,
+  "region": "ewr",
+  "plan": "vc2-1c-0.5gb",
+  "date_created": "2026-12-01T10:00:00+00:00",
+  "status": "pending",
+  "allowed_bandwidth": 1000,
+  "netmask_v4": "255.255.254.0",
+  "gateway_v4": "203.0.113.1",
+  "power_status": "stopped",
+  "server_status": "none",
+  "v6_network": "",
+  "v6_main_ip": "",
+  "v6_network_size": 0,
+  "label": "pingmesh-ewr",
+  "internal_ip": "",
+  "kvm": "https://my.vultr.com/subs/vps/novnc/api.php?data=example",
+  "hostname": "pingmesh-ewr",
+  "tags": [
+   "pingmesh"
+  ],
+  "os_id": 2284,
+  "app_id": 0,
+  "image_id": "",
+  "firewall_group_id": "",
+  "features": [
+   "ipv6"
+  ],
+  "user_scheme": "root",
+  "default_password": "example-not-a-secret"
+ }
+}

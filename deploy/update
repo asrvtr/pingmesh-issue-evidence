@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# One command to bring a running Pingmesh cluster to what you have checked out. Run it on your
+# workstation after `git pull`:
+#
+#   deploy/update                       # first time: deploy/update ~/pingmesh-deploy
+#   deploy/update --metro ewr           # a canary: the Controllers, then only the ewr Probe
+#   deploy/update --dry-run             # build and check, change nothing
+#
+# In this order (each step is safe to repeat, and skips what is already current):
+#   1. Builds the Linux binary from this checkout (deploy/build-release.sh, incremental).
+#   2. deploy/upgrade-cluster.sh: both Controllers (Primary first, with rollback), then every Probe.
+#   3. deploy/install-mtr: mtr on any Probe that lacks it (traces need it).
+#
+# DEPLOY_DIR is the --out directory of `pingmesh-vultr`. Give it once: it is remembered in
+# ~/.config/pingmesh/deploy-dir (or set PINGMESH_DEPLOY). Every other option goes to
+# upgrade-cluster.sh (--metro, --force, --controllers-only, --probes-only, --dry-run,
+# --ssh-identity FILE, --binary PATH to skip the build). --jobs N sets concurrent Probe
+# upgrades and mtr installs (default: 4). --skip-mtr leaves step 3 out.
+#
+# It refuses to build from a checkout that lacks commits of origin/main, which would put an old
+# version into production. --allow-stale builds it anyway.
+#
+# Written for bash 3.2 (macOS).
+set -eu
+
+here="$(cd "$(dirname "$0")" && pwd)"
+repo="$(cd "$here/.." && pwd)"
+die() { printf 'update: %s\n' "$*" >&2; exit 1; }
+say() { printf '==> %s\n' "$*"; }
+
+remembered="${XDG_CONFIG_HOME:-$HOME/.config}/pingmesh/deploy-dir"
+deploy=""; skip_mtr=0; dry=0; identity=""; have_binary=0; jobs=4; allow_stale=0
+args=""   # passed on, one per line (bash 3.2 has no safe empty arrays)
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --skip-mtr) skip_mtr=1; shift ;;
+    --allow-stale) allow_stale=1; shift ;;
+    --dry-run) dry=1; args="$args
+$1"; shift ;;
+    --ssh-identity) identity="${2:?}"; args="$args
+$1
+$2"; shift 2 ;;
+    --binary) have_binary=1; args="$args
+$1
+${2:?}"; shift 2 ;;
+    --jobs) jobs="${2:?}"; args="$args
+$1
+$jobs"; shift 2 ;;
+    --metro|--repo|--release) args="$args
+$1
+${2:?}"; shift 2 ;;
+    --*) args="$args
+$1"; shift ;;
+    *) [ -z "$deploy" ] || die "two deploy directories given: $deploy and $1"; deploy="$1"; shift ;;
+  esac
+done
+
+if [ -z "$deploy" ]; then deploy="${PINGMESH_DEPLOY:-}"; fi
+if [ -z "$deploy" ] && [ -s "$remembered" ]; then deploy="$(cat "$remembered")"; fi
+[ -n "$deploy" ] || die "say where the deploy directory is, once: deploy/update ~/pingmesh-deploy  (the --out of pingmesh-vultr)"
+[ -d "$deploy/controllers" ] || die "$deploy/controllers not found: that is not a pingmesh-vultr --out directory"
+
+# --- is this checkout current? -----------------------------------------------------------------------
+# Only for a build from it: --binary does not use the sources. A tree with no origin has nothing to
+# be compared with.
+if [ "$have_binary" = 0 ] && [ "$allow_stale" = 0 ] && git -C "$repo" remote get-url origin >/dev/null 2>&1; then
+  git -C "$repo" fetch -q origin main \
+    || die "cannot fetch origin/main, so cannot tell whether this checkout is current; --allow-stale deploys it anyway"
+  behind="$(git -C "$repo" rev-list --count HEAD..FETCH_HEAD)"
+  [ "$behind" = 0 ] || die "this checkout ($repo) lacks $behind commits of origin/main, so it would deploy an old build.
+  Update it first:  git -C $repo pull --ff-only origin main
+  Or, to deploy it as it is:  --allow-stale"
+fi
+
+deploy="$(cd "$deploy" && pwd)"
+if [ "$dry" = 0 ]; then
+  mkdir -p "$(dirname "$remembered")"
+  printf '%s\n' "$deploy" > "$remembered"
+fi
+
+# --- what is being deployed ------------------------------------------------------------------------
+if command -v git >/dev/null 2>&1 && git -C "$repo" rev-parse --git-dir >/dev/null 2>&1; then
+  say "deploying $(git -C "$repo" rev-parse --short HEAD) ($(git -C "$repo" log -1 --format=%s | cut -c1-60)) to $deploy"
+  if [ -n "$(git -C "$repo" status --porcelain --untracked-files=no)" ]; then
+    echo "   note: this checkout has uncommitted changes; they are part of the build" >&2
+  fi
+fi
+
+# --- 1 and 2: build, then Controllers and Probes ---------------------------------------------------
+set --
+if [ -n "$args" ]; then
+  old_ifs="$IFS"; IFS='
+'
+  # shellcheck disable=SC2086
+  set -- $args
+  IFS="$old_ifs"
+fi
+if [ "$have_binary" = 0 ]; then set -- --build "$@"; fi
+"$here/upgrade-cluster.sh" "$deploy" "$@"
+
+# --- 3: mtr on every Probe ---------------------------------------------------------------------------
+if [ "$skip_mtr" = 1 ] || [ "$dry" = 1 ]; then
+  say "skipping mtr on the Probes"
+else
+  say "checking mtr on the Probes"
+  set -- --jobs "$jobs"
+  [ -z "$identity" ] || set -- --jobs "$jobs" --ssh-identity "$identity"
+  python3 "$here/install-mtr" "$deploy" "$@"
+fi
+say "done. Matrix and Alerts are on the Primary Controller's web UI."

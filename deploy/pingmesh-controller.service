@@ -1,0 +1,28 @@
+# The Pingmesh Controller, one per Controller VM. Installed by install-controller.sh as
+# /etc/systemd/system/pingmesh-controller.service, with the binary at /usr/local/bin/pingmesh.
+
+[Unit]
+Description=Pingmesh Controller
+After=network-online.target clickhouse-server.service
+Wants=network-online.target clickhouse-server.service
+
+[Service]
+User=pingmesh
+Group=pingmesh
+ExecStart=/usr/local/bin/pingmesh controller run --config /etc/pingmesh/controller.toml
+# The Controller keeps no state of its own besides ssh's known_hosts here; the data is in ClickHouse.
+StateDirectory=pingmesh
+WorkingDirectory=/var/lib/pingmesh
+Environment=HOME=/var/lib/pingmesh
+Restart=always
+RestartSec=5
+LimitNOFILE=65536
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/pingmesh
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,56 @@
+# Interop for crates/stamp: our STAMP codec exchanges real packets with the upstream
+# implementation's own binary (asmie/stamp-suite), as an independent peer, in both directions.
+# It fails if the two disagree (ticket 25, criterion 4; ADR-0014).
+#
+# It is a separate workflow from release.yml so the release job stays light. It builds the
+# upstream binary from crates.io at the exact version below, which is the version the vendored
+# code was taken from, and the binary is not linked into anything we ship.
+name: stamp-interop
+on:
+  pull_request:
+    paths:
+      - "crates/stamp/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/stamp-interop.yml"
+  push:
+    branches: [main]
+    paths:
+      - "crates/stamp/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/stamp-interop.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  # Keep in step with crates/stamp/src/vendored/README.md.
+  STAMP_SUITE_VERSION: "1.1.0"
+jobs:
+  interop:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        # stamp-suite's MSRV is 1.87.0.
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+      - name: Cache the upstream binary
+        id: upstream-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/stamp-suite
+          key: stamp-suite-${{ env.STAMP_SUITE_VERSION }}-${{ runner.os }}
+      - name: Build the upstream binary
+        if: steps.upstream-cache.outputs.cache-hit != 'true'
+        run: cargo install stamp-suite --version "=$STAMP_SUITE_VERSION" --locked --root "$HOME/stamp-suite"
+      - name: It is the version we vendored
+        run: |
+          got="$("$HOME/stamp-suite/bin/stamp-suite" --version)"
+          [ "$got" = "stamp-suite $STAMP_SUITE_VERSION" ] || { echo "got '$got'"; exit 1; }
+      - name: Exchange packets with it
+        run: |
+          export STAMP_SUITE_BIN="$HOME/stamp-suite/bin/stamp-suite"
+          cargo test --locked -p pingmesh-stamp --test interop -- --ignored --test-threads=1

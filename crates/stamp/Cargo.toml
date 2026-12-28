@@ -1,0 +1,13 @@
+[package]
+name = "pingmesh-stamp"
+description = "STAMP (RFC 8762) packet codec, vendored from stamp-suite: bytes in, bytes out, no sockets."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Only for the `serde` derives on the vendored `ClockFormat`; already in the workspace.
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

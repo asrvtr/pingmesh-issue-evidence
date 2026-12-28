@@ -1,0 +1,323 @@
+--- a/src/packets.rs
++++ b/packets.rs
+@@ -3,12 +3,6 @@
+ //! Each base packet's layout is declared once with `wire_packet!`, which
+ //! generates the struct, its big-endian `to_bytes`/`from_bytes` and the
+ //! lenient parsers, and checks at compile time that the fields tile the packet.
+-//! [`Extended`](crate::packets::Extended) adds the TLVs that follow a base
+-//! packet.
+-
+-use thiserror::Error;
+-
+-use crate::tlv::{TlvError, TlvList};
+ 
+ /// Receive-buffer capacity for the 16-bit UDP length limit (IPv4 allows 65507
+ /// payload bytes). Accommodates padded probes without datagram truncation.
+@@ -32,13 +26,15 @@
+ /// Offset of the SSID field in authenticated packets (RFC 8972 §3).
+ pub(crate) const AUTH_SSID_OFFSET: usize = 26;
+ 
++/// IPv4 header size without options (RFC 791). Upstream takes this from its TLV module.
++pub(crate) const IPV4_FIXED_HEADER_SIZE: usize = 20;
++
+ /// UDP header size (RFC 768).
+ pub(crate) const UDP_HEADER_SIZE: usize = 8;
+ 
+ /// Largest UDP payload over IPv4: the 16-bit Total Length minus the IPv4 and
+ /// UDP headers.
+-pub(crate) const MAX_UDP_PAYLOAD_IPV4: usize =
+-    65_535 - crate::tlv::IPV4_FIXED_HEADER_SIZE - UDP_HEADER_SIZE;
++pub(crate) const MAX_UDP_PAYLOAD_IPV4: usize = 65_535 - IPV4_FIXED_HEADER_SIZE - UDP_HEADER_SIZE;
+ 
+ /// Largest UDP payload over IPv6 without jumbograms: the 16-bit Payload Length
+ /// covers only the UDP header and payload.
+@@ -75,17 +71,26 @@
+ }
+ 
+ /// Errors that can occur during packet parsing or processing.
+-#[derive(Error, Debug, Clone, PartialEq, Eq)]
++#[derive(Debug, Clone, PartialEq, Eq)]
+ pub enum PacketError {
+     /// Buffer is too small for the packet type.
+-    #[error("Buffer too small: expected at least {expected} bytes, got {actual}")]
+     BufferTooSmall { expected: usize, actual: usize },
++}
+ 
+-    /// TLV parsing or validation error.
+-    #[error("TLV error: {0}")]
+-    TlvError(#[from] TlvError),
++// Hand-written in place of upstream's `thiserror` derive; same message text.
++impl std::fmt::Display for PacketError {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        match self {
++            Self::BufferTooSmall { expected, actual } => write!(
++                f,
++                "Buffer too small: expected at least {expected} bytes, got {actual}"
++            ),
++        }
++    }
+ }
+ 
++impl std::error::Error for PacketError {}
++
+ // ============================================================================
+ // Wire format parsing helpers
+ // ============================================================================
+@@ -405,95 +410,3 @@
+         hmac: [u8; 16] = AUTH_HMAC_OFFSET,
+     }
+ }
+-
+-/// A base packet followed by RFC 8972 TLVs. The base packet's own HMAC (in
+-/// authenticated mode) covers only the base packet; TLV integrity uses the
+-/// HMAC TLV (RFC 8972 §4.8).
+-#[derive(Debug, Clone, PartialEq, Eq)]
+-pub struct Extended<B> {
+-    /// The base packet.
+-    pub base: B,
+-    /// TLVs following the base packet.
+-    pub tlvs: TlvList,
+-}
+-
+-/// Unauthenticated Session-Sender test packet with TLVs.
+-pub type ExtendedPacketUnauthenticated = Extended<PacketUnauthenticated>;
+-/// Unauthenticated reflected packet with TLVs.
+-pub type ExtendedReflectedPacketUnauthenticated = Extended<ReflectedPacketUnauthenticated>;
+-/// Authenticated Session-Sender test packet with TLVs.
+-pub type ExtendedPacketAuthenticated = Extended<PacketAuthenticated>;
+-/// Authenticated reflected packet with TLVs.
+-pub type ExtendedReflectedPacketAuthenticated = Extended<ReflectedPacketAuthenticated>;
+-
+-impl<B: BasePacket> Extended<B> {
+-    /// Base packet size in octets.
+-    pub const BASE_SIZE: usize = B::SIZE;
+-
+-    /// A packet with no TLVs.
+-    #[must_use]
+-    pub fn new(base: B) -> Self {
+-        Self {
+-            base,
+-            tlvs: TlvList::new(),
+-        }
+-    }
+-
+-    /// A packet with the given TLVs.
+-    #[must_use]
+-    pub fn with_tlvs(base: B, tlvs: TlvList) -> Self {
+-        Self { base, tlvs }
+-    }
+-
+-    /// Parses a complete base packet and a well-formed TLV list.
+-    ///
+-    /// # Errors
+-    /// Returns an error if the base packet is short or a TLV is malformed.
+-    pub fn from_bytes(buf: &[u8]) -> Result<Self, PacketError> {
+-        let base = B::from_wire(buf)?;
+-        let tlvs = if buf.len() > B::SIZE {
+-            TlvList::parse(&buf[B::SIZE..])?
+-        } else {
+-            TlvList::new()
+-        };
+-        Ok(Self { base, tlvs })
+-    }
+-
+-    /// Parses leniently: a short base packet is zero-filled (RFC 8762 §4.6)
+-    /// and malformed TLVs are kept with the M flag instead of failing.
+-    /// Also returns the zero-filled base packet, which HMAC verification uses.
+-    #[must_use]
+-    pub fn from_bytes_lenient(buf: &[u8]) -> (Self, B::Bytes) {
+-        let (base, canonical) = B::from_wire_lenient(buf);
+-        let tlvs = if buf.len() > B::SIZE {
+-            TlvList::parse_lenient(&buf[B::SIZE..]).0
+-        } else {
+-            TlvList::new()
+-        };
+-        (Self { base, tlvs }, canonical)
+-    }
+-
+-    /// Serializes the base packet followed by the TLVs.
+-    #[must_use]
+-    pub fn to_bytes(&self) -> Vec<u8> {
+-        let mut buf = Vec::with_capacity(self.wire_size());
+-        buf.extend_from_slice(self.base.to_wire().as_ref());
+-        self.tlvs.write_to(&mut buf);
+-        buf
+-    }
+-
+-    /// Total wire size in octets.
+-    #[must_use]
+-    pub fn wire_size(&self) -> usize {
+-        B::SIZE + self.tlvs.wire_size()
+-    }
+-
+-    /// Whether any TLVs follow the base packet.
+-    #[must_use]
+-    pub fn has_tlvs(&self) -> bool {
+-        !self.tlvs.is_empty()
+-    }
+-}
+-
+-#[cfg(test)]
+-mod tests;
+--- a/src/clock_format.rs
++++ b/clock_format.rs
+@@ -1,19 +1,13 @@
+ use std::fmt;
+ 
+-use clap::ValueEnum;
+-
+ /// Format of the 64-bit STAMP timestamps: NTP or PTP.
+-#[derive(
+-    Copy, Clone, PartialEq, Eq, Debug, Default, ValueEnum, serde::Serialize, serde::Deserialize,
+-)]
++#[derive(Copy, Clone, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+ pub enum ClockFormat {
+     /// Network Time Protocol timestamp format (RFC 5905).
+     #[default]
+-    #[value(name = "NTP")]
+     #[serde(rename = "NTP")]
+     NTP,
+     /// Precision Time Protocol timestamp format (IEEE 1588).
+-    #[value(name = "PTP")]
+     #[serde(rename = "PTP")]
+     PTP,
+ }
+@@ -32,67 +26,8 @@
+     use super::*;
+ 
+     #[test]
+-    fn test_clock_format_parsing() {
+-        assert_eq!(
+-            ClockFormat::from_str("NTP", false).unwrap(),
+-            ClockFormat::NTP
+-        );
+-        assert_eq!(
+-            ClockFormat::from_str("PTP", false).unwrap(),
+-            ClockFormat::PTP
+-        );
+-        assert!(ClockFormat::from_str("INVALID", false).is_err());
+-    }
+-
+-    #[test]
+     fn test_clock_format_display() {
+         assert_eq!(ClockFormat::NTP.to_string(), "NTP");
+         assert_eq!(ClockFormat::PTP.to_string(), "PTP");
+     }
+-
+-    #[test]
+-    fn test_clock_format_case_insensitive() {
+-        // ValueEnum supports case-insensitive parsing with ignore_case=true
+-        assert_eq!(
+-            ClockFormat::from_str("ntp", true).unwrap(),
+-            ClockFormat::NTP
+-        );
+-        assert_eq!(
+-            ClockFormat::from_str("ptp", true).unwrap(),
+-            ClockFormat::PTP
+-        );
+-    }
+-
+-    #[test]
+-    fn test_clock_format_case_sensitive() {
+-        // With ignore_case=false, only exact match works
+-        assert!(ClockFormat::from_str("ntp", false).is_err());
+-        assert!(ClockFormat::from_str("ptp", false).is_err());
+-        assert!(ClockFormat::from_str("Ntp", false).is_err());
+-    }
+-
+-    #[test]
+-    fn test_clock_format_empty_string() {
+-        assert!(ClockFormat::from_str("", false).is_err());
+-    }
+-
+-    #[test]
+-    fn test_clock_format_whitespace() {
+-        assert!(ClockFormat::from_str(" NTP", false).is_err());
+-        assert!(ClockFormat::from_str("NTP ", false).is_err());
+-    }
+-
+-    #[test]
+-    fn test_clock_format_roundtrip() {
+-        // Parse -> Display -> Parse should give same result
+-        let ntp = ClockFormat::from_str("NTP", false).unwrap();
+-        let ntp_str = ntp.to_string();
+-        let ntp_again = ClockFormat::from_str(&ntp_str, false).unwrap();
+-        assert_eq!(ntp, ntp_again);
+-
+-        let ptp = ClockFormat::from_str("PTP", false).unwrap();
+-        let ptp_str = ptp.to_string();
+-        let ptp_again = ClockFormat::from_str(&ptp_str, false).unwrap();
+-        assert_eq!(ptp, ptp_again);
+-    }
+ }
+--- a/src/time.rs
++++ b/time.rs
+@@ -1,15 +1,9 @@
+-use crate::configuration::ClockFormat;
++use super::clock_format::ClockFormat;
+ 
+ /// Offset in seconds between NTP epoch (1900-01-01) and Unix epoch (1970-01-01).
+ const NTP_UNIX_OFFSET: i64 = 2208988800;
+ 
+ /// Returns the current UTC timestamp in the requested STAMP clock format.
+-///
+-/// ```
+-/// use stamp_suite::configuration::ClockFormat;
+-/// use stamp_suite::time::generate_timestamp;
+-/// let timestamp = generate_timestamp(ClockFormat::NTP);
+-/// ```
+ pub fn generate_timestamp(cs: ClockFormat) -> u64 {
+     let (secs, nanos) = unix_now();
+     timestamp_from_parts(secs, nanos, cs)
+--- a/src/error_estimate.rs
++++ b/error_estimate.rs
+@@ -4,9 +4,7 @@
+ //! S=1 declares synchronization; Z=0 selects NTP, Z=1 PTP.
+ //! Error in seconds: Multiplier × 2^(Scale - 32).
+ 
+-use thiserror::Error;
+-
+-use crate::clock_format::ClockFormat;
++use super::clock_format::ClockFormat;
+ 
+ /// Error estimate for STAMP timestamps (RFC 8762 §4.2.1).
+ ///
+@@ -27,13 +25,23 @@
+ }
+ 
+ /// Errors that can occur when creating or parsing an ErrorEstimate.
+-#[derive(Error, Debug, Clone, PartialEq, Eq)]
++#[derive(Debug, Clone, PartialEq, Eq)]
+ pub enum ErrorEstimateError {
+     /// Scale value exceeds the maximum of 63.
+-    #[error("Scale value {0} exceeds maximum of 63")]
+     ScaleOutOfRange(u8),
+ }
+ 
++// Hand-written in place of upstream's `thiserror` derive; same message text.
++impl std::fmt::Display for ErrorEstimateError {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        match self {
++            Self::ScaleOutOfRange(scale) => write!(f, "Scale value {scale} exceeds maximum of 63"),
++        }
++    }
++}
++
++impl std::error::Error for ErrorEstimateError {}
++
+ impl ErrorEstimate {
+     /// Creates an error estimate. `z_flag` selects NTP (`false`) or PTP (`true`).
+     ///
+--- a/src/receiver/assemble.rs
++++ b/assemble.rs
+@@ -1,6 +1,8 @@
+-//! Reflected packet assembly (RFC 8762 §4.3) with TLV handling (RFC 8972).
++//! Reflected packet assembly (RFC 8762 §4.3). Only the unauthenticated assembler.
+ 
+-use super::*;
++use super::clock_format::ClockFormat;
++use super::packets::{PacketUnauthenticated, ReflectedPacketUnauthenticated};
++use super::time::generate_timestamp;
+ 
+ /// Assembles an unauthenticated reflected packet from a received test packet.
+ ///

@@ -1,0 +1,59 @@
+{
+ "firewall_rules": [
+  {
+   "id": 1,
+   "type": "v4",
+   "ip_type": "v4",
+   "action": "accept",
+   "protocol": "tcp",
+   "port": "7070",
+   "subnet": "203.0.113.10",
+   "subnet_size": 32,
+   "source": "",
+   "notes": "pingmesh: Agent port from the ewr Probe"
+  },
+  {
+   "id": 2,
+   "type": "v6",
+   "ip_type": "v6",
+   "action": "accept",
+   "protocol": "icmp",
+   "port": "",
+   "subnet": "::",
+   "subnet_size": 0,
+   "source": "",
+   "notes": ""
+  },
+  {
+   "id": 3,
+   "type": "v4",
+   "ip_type": "v4",
+   "action": "accept",
+   "protocol": "tcp",
+   "port": "443",
+   "subnet": "",
+   "subnet_size": 0,
+   "source": "cloudflare",
+   "notes": "added by hand"
+  },
+  {
+   "id": 4,
+   "type": "v6",
+   "ip_type": "v6",
+   "action": "accept",
+   "protocol": "tcp",
+   "port": "22",
+   "subnet": "2001:db8:a::10",
+   "subnet_size": 128,
+   "source": "",
+   "notes": ""
+  }
+ ],
+ "meta": {
+  "total": 4,
+  "links": {
+   "next": "",
+   "prev": ""
+  }
+ }
+}

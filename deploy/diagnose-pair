@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""diagnose-pair: is a flaky Pair really losing packets, or is the Agent's 900 ms limit too short?
+
+    deploy/diagnose-pair DEPLOY_DIR SRC DST [--count 120] [--family 4|6|both] [--via METRO]
+                         [--ssh-identity FILE] [--install-mtr]
+
+Runs from your machine. It logs in to a Controller (--via, default the first installed one), and from
+there to the two Probes (only the Controllers may SSH to Probes), and measures SRC to DST and DST to SRC
+at the same time, for IPv4 and IPv6, the way the Agent does but waiting 5 s instead of 900 ms for each
+answer (see deploy/diagnose-probe.py). It takes about COUNT seconds.
+
+Reading the result for a direction:
+  "answered LATE" greater than 0   the Agent's 900 ms limit is too short for this path
+  "NEVER answered" greater than 0  packets really are being dropped: show the mtr hops to your network team
+  both 0                           the path is fine right now; the Alert was a short event, see the Pair page
+"""
+import argparse
+import csv
+import os
+import subprocess
+import sys
+import threading
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PORT = 7070
+
+
+def inventory(path):
+    with open(path, newline="") as f:
+        rows = [r for r in csv.DictReader(l for l in f if l.strip() and not l.startswith("#"))]
+    return {r["metro"].strip(): ((r.get("ipv4") or "").strip(), (r.get("ipv6") or "").strip()) for r in rows}
+
+
+def first_controller(deploy):
+    root = os.path.join(deploy, "controllers")
+    for m in sorted(os.listdir(root)) if os.path.isdir(root) else []:
+        if os.path.exists(os.path.join(root, m, "installed")):
+            return m
+    return None
+
+
+def main(argv=None, run=subprocess.run):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("deploy")
+    ap.add_argument("src")
+    ap.add_argument("dst")
+    ap.add_argument("--count", type=int, default=120)
+    ap.add_argument("--family", choices=["4", "6", "both"], default="both")
+    ap.add_argument("--via")
+    ap.add_argument("--ssh-identity")
+    ap.add_argument("--install-mtr", action="store_true")
+    a = ap.parse_args(argv)
+    inv = inventory(os.path.join(a.deploy, "inventory.csv"))
+    for m in (a.src, a.dst):
+        if m not in inv:
+            print(f"diagnose-pair: {m} is not in {a.deploy}/inventory.csv", file=sys.stderr)
+            return 1
+    via = a.via or first_controller(a.deploy)
+    if not via:
+        print("diagnose-pair: no installed Controller found; pass --via METRO", file=sys.stderr)
+        return 1
+    ctl = open(os.path.join(a.deploy, "controllers", via, "address")).read().strip()
+    script = open(os.path.join(HERE, "diagnose-probe.py")).read()
+    ssh = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15"] + (["-i", a.ssh_identity] if a.ssh_identity else [])
+    inner = "ssh -i /etc/pingmesh/id_ed25519 -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new"
+    jobs = []
+    for s, d in ((a.src, a.dst), (a.dst, a.src)):
+        for fam, idx in (("IPv4", 0), ("IPv6", 1)):
+            if a.family != "both" and a.family != fam[-1]:
+                continue
+            target = inv[d][idx]
+            if not target:
+                print(f"{s} -> {d} {fam}: {d} has no {fam} address, skipped")
+                continue
+            jobs.append((f"{s} -> {d}  {fam}", s, target))
+    if a.install_mtr:
+        for m in (a.src, a.dst):
+            run(ssh + [f"root@{ctl}", f"{inner} root@{inv[m][0]} 'command -v mtr >/dev/null || (apt-get update -qq && apt-get install -y -qq mtr-tiny) >/dev/null 2>&1'"])
+    print(f"Measuring {len(jobs)} direction(s) for about {a.count} s, from {via} ({ctl}) ...", flush=True)
+    outputs = {}
+
+    def go(job):
+        title, s, target = job
+        cmd = ssh + [f"root@{ctl}", f"{inner} root@{inv[s][0]} python3 - {target} {PORT} {a.count}"]
+        r = run(cmd, input=script, capture_output=True, text=True)
+        outputs[title] = (r.returncode, (r.stdout or "") + (r.stderr or ""))
+
+    threads = [threading.Thread(target=go, args=(j,)) for j in jobs]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    bad = 0
+    for title, _, _ in jobs:
+        rc, text = outputs[title]
+        print(f"\n===== {title} =====\n{text.rstrip()}")
+        bad += rc != 0
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

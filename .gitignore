@@ -1,0 +1,6 @@
+/target
+/.claude/worktrees/
+
+# Provisioning output: holds the Controllers private SSH key. Never commit.
+pingmesh-deploy/
+__pycache__/

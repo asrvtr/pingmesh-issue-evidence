@@ -1,0 +1,11 @@
+{
+ "firewall_group": {
+  "id": "5e6a1f0c-2d3b-4c4d-8e9f-0a1b2c3d4e5f",
+  "description": "pingmesh",
+  "date_created": "2026-12-01T10:00:00+00:00",
+  "date_modified": "2026-12-01T10:00:00+00:00",
+  "instance_count": 0,
+  "rule_count": 0,
+  "max_rule_count": 50
+ }
+}

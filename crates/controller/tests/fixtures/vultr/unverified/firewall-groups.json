@@ -1,0 +1,29 @@
+{
+ "firewall_groups": [
+  {
+   "id": "1b2c3d4e-0000-4000-8000-00000000aaaa",
+   "description": "web",
+   "date_created": "2026-11-01T10:00:00+00:00",
+   "date_modified": "2026-11-01T10:00:00+00:00",
+   "instance_count": 2,
+   "rule_count": 2,
+   "max_rule_count": 50
+  },
+  {
+   "id": "5e6a1f0c-2d3b-4c4d-8e9f-0a1b2c3d4e5f",
+   "description": "pingmesh",
+   "date_created": "2026-12-01T10:00:00+00:00",
+   "date_modified": "2026-12-01T10:05:00+00:00",
+   "instance_count": 1,
+   "rule_count": 4,
+   "max_rule_count": 50
+  }
+ ],
+ "meta": {
+  "total": 2,
+  "links": {
+   "next": "",
+   "prev": ""
+  }
+ }
+}

@@ -1,0 +1,10 @@
+{
+ "available_plans": [
+  "vbm-6c-32gb-amd",
+  "vc2-1c-1gb",
+  "vhf-1c-1gb",
+  "vhp-1c-1gb-amd",
+  "voc-c-1c-2gb-25s-amd"
+ ],
+ "available_vpc_only_plans": []
+}

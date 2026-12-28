@@ -1,0 +1,382 @@
+#!/usr/bin/env python3
+"""collect-probe-reboot-evidence: read-only canary evidence for issue #28.
+
+    deploy/collect-probe-reboot-evidence DEPLOY_DIR --metro M --phase PHASE [--output FILE]
+        [--baseline FILE] [--max-conntrack-pct N] [--via METRO] [--ssh-identity FILE]
+
+Runs from your machine through a Controller (the only host allowed to SSH to
+Probes). It changes nothing on the Probe: it streams deploy/probe-tuning.sh
+with `--check`, then deploy/probe-reboot-evidence.sh, and records both in a
+JSON report. `--phase` is one of:
+
+  pre          before the approved reboot: verifies canonical tuning and records
+               the pre-reboot baseline (boot_id, counters, hashes)
+  post-boot    immediately after the Probe is back; requires --baseline FILE
+               from `pre` and verifies the boot_id changed, the canonical check
+               passes, no nf_conntrack table-full message appeared since boot,
+               and conntrack occupancy is under --max-conntrack-pct (default 50)
+  post-refill  after the Mesh has refilled; requires --baseline FILE from
+               `post-boot` and verifies the same boot_id, Agent activity and an
+               advanced last-export, zero increases in table-full/NIC/qdisc/
+               softnet counters, and conntrack headroom
+
+See docs/runbooks/probe-tuning-reboot.md. This tool never reboots anything and
+a run alone does not close issue #28; a real approved canary reboot and its
+recorded evidence do.
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+from datetime import datetime, timezone
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import importlib.machinery  # noqa: E402
+import importlib.util  # noqa: E402
+
+# diagnose-pair has no .py suffix, so load it by path (load_module() is gone in Python 3.15).
+_loader = importlib.machinery.SourceFileLoader("diagnose_pair", os.path.join(HERE, "diagnose-pair"))
+_pair = importlib.util.module_from_spec(importlib.util.spec_from_loader("diagnose_pair", _loader))
+_loader.exec_module(_pair)
+
+TUNING_SCRIPT = os.path.join(HERE, "probe-tuning.sh")
+EVIDENCE_SCRIPT = os.path.join(HERE, "probe-reboot-evidence.sh")
+
+EXPECTED_SYSCTL_KEYS = [
+    "net.netfilter.nf_conntrack_max",
+    "net.netfilter.nf_conntrack_buckets",
+    "net.netfilter.nf_conntrack_tcp_timeout_established",
+    "net.netfilter.nf_conntrack_tcp_timeout_time_wait",
+    "net.netfilter.nf_conntrack_tcp_timeout_fin_wait",
+    "net.netfilter.nf_conntrack_tcp_timeout_close",
+    "net.netfilter.nf_conntrack_tcp_timeout_syn_sent",
+    "net.netfilter.nf_conntrack_tcp_timeout_syn_recv",
+    "net.netfilter.nf_conntrack_tcp_timeout_last_ack",
+    "net.netfilter.nf_conntrack_udp_timeout",
+    "net.netfilter.nf_conntrack_icmp_timeout",
+    "net.netfilter.nf_conntrack_generic_timeout",
+    "net.ipv4.tcp_max_syn_backlog",
+    "net.core.netdev_max_backlog",
+    "net.ipv4.tcp_max_tw_buckets",
+    "net.ipv4.tcp_fin_timeout",
+    "net.ipv4.ip_local_port_range",
+]
+
+COUNTER_KEYS = [
+    "dmesg_table_full",
+    "softnet_dropped",
+    "nic_rx_dropped",
+    "nic_tx_dropped",
+    "nic_rx_errors",
+    "nic_tx_errors",
+    "qdisc_dropped",
+    "qdisc_overlimits",
+]
+
+REQUIRED_KEYS = [
+    "boot_id",
+    "uptime_seconds",
+    "kernel",
+    "hostname",
+    "module_loaded",
+    "hashsize",
+    "conntrack_count",
+    "conntrack_max",
+    "sysctl_conf_sha256",
+    "modprobe_conf_sha256",
+    "modules_load_conf_sha256",
+    "agent_active",
+    "agent_version",
+    "agent_last_export",
+] + COUNTER_KEYS + [f"sysctl:{key}" for key in EXPECTED_SYSCTL_KEYS]
+
+
+def positive_pct(value):
+    try:
+        n = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be an integer from 1 to 100") from exc
+    if not 1 <= n <= 100:
+        raise argparse.ArgumentTypeError("must be an integer from 1 to 100")
+    return n
+
+
+def parse_int(evidence, key):
+    try:
+        return int(evidence.get(key, ""))
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_evidence(text):
+    evidence = {}
+    for line in text.splitlines():
+        if not line.startswith("r\t"):
+            continue
+        parts = line.split("\t", 2)
+        if len(parts) == 3 and parts[1]:
+            evidence[parts[1]] = parts[2].strip()
+    return evidence
+
+
+def clip(text, limit=4000):
+    text = text.strip()
+    return text if len(text) <= limit else text[:limit] + "\n...(truncated)"
+
+
+def load_baseline(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            report = json.load(f)
+        evidence = report["evidence"]
+        if not isinstance(evidence, dict):
+            raise ValueError("evidence is not an object")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise ValueError(f"cannot read baseline {path}: {exc}") from exc
+    return report
+
+
+def ssh_result(run, args, script_text, timeout=300):
+    try:
+        return run(args, input=script_text, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        return subprocess.CompletedProcess(
+            args, 124,
+            (exc.stdout.decode() if isinstance(exc.stdout, bytes) else exc.stdout or ""),
+            ((exc.stderr.decode() if isinstance(exc.stderr, bytes) else exc.stderr or "")
+             + f"\ntimed out after {exc.timeout}s"),
+        )
+    except OSError as exc:
+        return subprocess.CompletedProcess(args, 127, "", str(exc))
+
+
+def add_check(checks, name, ok, detail):
+    checks.append({"name": name, "ok": bool(ok), "detail": detail})
+
+
+def conntrack_check(checks, evidence, pct, require_traffic):
+    count = parse_int(evidence, "conntrack_count")
+    maximum = parse_int(evidence, "conntrack_max")
+    if count is None or maximum is None or maximum <= 0:
+        add_check(checks, "conntrack_headroom", False,
+                  f"count={evidence.get('conntrack_count', 'missing')} "
+                  f"max={evidence.get('conntrack_max', 'missing')}")
+        return
+    limit = maximum * pct // 100
+    pct_now = 100.0 * count / maximum
+    ok = count <= limit and (count > 0 or not require_traffic)
+    detail = f"{count}/{maximum} ({pct_now:.1f}%) <= {pct}%"
+    if require_traffic:
+        detail += " and count > 0 after Mesh refill"
+    add_check(checks, "conntrack_headroom", ok, detail)
+
+
+def phase_checks(phase, evidence, baseline, tuning, pct):
+    checks = []
+
+    add_check(
+        checks, "tuning_check", tuning.returncode == 0,
+        "probe-tuning.sh --check passed" if tuning.returncode == 0
+        else f"exit {tuning.returncode}: {clip((tuning.stderr or tuning.stdout) or 'no output', 500)}",
+    )
+
+    unavailable = [k for k in REQUIRED_KEYS if not evidence.get(k) or evidence.get(k) == "na"]
+    detail = "all required evidence present" if not unavailable else (
+        "missing or na: " + ", ".join(unavailable[:10])
+        + (f" (+{len(unavailable) - 10} more)" if len(unavailable) > 10 else "")
+    )
+    add_check(checks, "evidence_complete", not unavailable, detail)
+
+    add_check(checks, "module_loaded", evidence.get("module_loaded") == "1",
+              f"nf_conntrack module_loaded={evidence.get('module_loaded', 'missing')}")
+    add_check(checks, "hashsize_32768", evidence.get("hashsize") == "32768",
+              f"runtime hashsize={evidence.get('hashsize', 'missing')}")
+    recorded = [k for k in EXPECTED_SYSCTL_KEYS
+                if evidence.get(f"sysctl:{k}") and evidence.get(f"sysctl:{k}") != "na"]
+    add_check(checks, "sysctl_values_recorded", len(recorded) == len(EXPECTED_SYSCTL_KEYS),
+              f"{len(recorded)}/{len(EXPECTED_SYSCTL_KEYS)} runtime sysctl values recorded "
+              "(exact expected values verified by probe-tuning.sh --check)")
+
+    conntrack_check(checks, evidence, pct, require_traffic=(phase == "post-refill"))
+
+    if phase == "pre":
+        add_check(checks, "baseline_recorded", True,
+                  f"pre-reboot snapshot boot_id={evidence.get('boot_id', 'missing')}")
+        return checks
+
+    base = baseline["evidence"]
+
+    if phase == "post-boot":
+        old_boot = base.get("boot_id", "")
+        new_boot = evidence.get("boot_id", "")
+        add_check(checks, "boot_id_changed",
+                  bool(old_boot and new_boot and old_boot != new_boot),
+                  f"{old_boot or 'missing'} -> {new_boot or 'missing'}")
+        table_full = parse_int(evidence, "dmesg_table_full")
+        add_check(checks, "no_table_full_since_boot",
+                  table_full == 0, f"dmesg_table_full={evidence.get('dmesg_table_full', 'missing')}")
+        uptime = parse_int(evidence, "uptime_seconds")
+        add_check(checks, "uptime_recorded", uptime is not None,
+                  f"uptime_seconds={evidence.get('uptime_seconds', 'missing')}")
+        return checks
+
+    # post-refill
+    base_boot = base.get("boot_id", "")
+    boot = evidence.get("boot_id", "")
+    add_check(checks, "same_boot_as_baseline",
+              bool(base_boot and boot and base_boot == boot),
+              f"{base_boot or 'missing'} == {boot or 'missing'}")
+
+    table_full = parse_int(evidence, "dmesg_table_full")
+    add_check(checks, "no_table_full_since_boot",
+              table_full == 0, f"dmesg_table_full={evidence.get('dmesg_table_full', 'missing')}")
+
+    active = evidence.get("agent_active")
+    add_check(checks, "agent_active", active == "active",
+              f"pingmesh-agent.service is {active or 'missing'}")
+
+    old_export = parse_int(base, "agent_last_export")
+    new_export = parse_int(evidence, "agent_last_export")
+    add_check(checks, "agent_last_export_advanced",
+              old_export is not None and new_export is not None and new_export > old_export,
+              f"last-export {base.get('agent_last_export', 'missing')} -> "
+              f"{evidence.get('agent_last_export', 'missing')}")
+
+    deltas = []
+    bad = []
+    for key in COUNTER_KEYS:
+        before = parse_int(base, key)
+        after = parse_int(evidence, key)
+        if before is None or after is None:
+            bad.append(f"{key}: missing/na")
+            continue
+        delta = after - before
+        deltas.append(f"{key} {before}->{after}")
+        if delta != 0:
+            bad.append(f"{key}: {before}->{after} (delta {delta:+d})")
+    add_check(checks, "counters_unchanged", not bad,
+              "; ".join(bad) if bad else "; ".join(deltas))
+    return checks
+
+
+def main(argv=None, run=subprocess.run):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("deploy")
+    ap.add_argument("--metro", required=True, help="the one canary Probe (never the fleet)")
+    ap.add_argument("--phase", required=True, choices=["pre", "post-boot", "post-refill"])
+    ap.add_argument("--baseline", help="JSON report from the previous phase (required for post-*)")
+    ap.add_argument("--output", metavar="FILE", help="write the JSON evidence report here")
+    ap.add_argument("--max-conntrack-pct", type=positive_pct, default=50, metavar="N",
+                    help="fail when conntrack count exceeds this percent of max (default: 50)")
+    ap.add_argument("--via", help="Controller to go through (default: first installed)")
+    ap.add_argument("--ssh-identity")
+    a = ap.parse_args(argv)
+
+    if a.phase != "pre" and not a.baseline:
+        ap.error(f"--phase {a.phase} requires --baseline FILE")
+    if a.phase == "pre" and a.baseline:
+        ap.error("--phase pre records the baseline; it does not take --baseline")
+
+    inv = _pair.inventory(os.path.join(a.deploy, "inventory.csv"))
+    if a.metro not in inv:
+        print(f"collect-probe-reboot-evidence: not in {a.deploy}/inventory.csv: {a.metro}",
+              file=sys.stderr)
+        return 1
+    via = a.via or _pair.first_controller(a.deploy)
+    if not via:
+        print("collect-probe-reboot-evidence: no installed Controller found; pass --via METRO",
+              file=sys.stderr)
+        return 1
+    ctl = open(os.path.join(a.deploy, "controllers", via, "address")).read().strip()
+
+    baseline = None
+    if a.baseline:
+        expected_phase = {"post-boot": "pre", "post-refill": "post-boot"}[a.phase]
+        try:
+            baseline = load_baseline(a.baseline)
+            if baseline.get("metro") != a.metro:
+                raise ValueError(
+                    f"baseline metro {baseline.get('metro')!r} does not match --metro {a.metro!r}"
+                )
+            if baseline.get("phase") != expected_phase:
+                raise ValueError(
+                    f"baseline phase {baseline.get('phase')!r} must be {expected_phase!r} "
+                    f"for --phase {a.phase}"
+                )
+        except ValueError as exc:
+            print(f"collect-probe-reboot-evidence: {exc}", file=sys.stderr)
+            return 2
+
+    ssh = [
+        "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
+        "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2",
+    ] + (["-i", a.ssh_identity] if a.ssh_identity else [])
+    inner = (
+        "ssh -i /etc/pingmesh/id_ed25519 -o BatchMode=yes -o ConnectTimeout=10 "
+        "-o ServerAliveInterval=15 -o ServerAliveCountMax=2 "
+        "-o StrictHostKeyChecking=accept-new"
+    )
+    probe = inv[a.metro][0]
+    with open(TUNING_SCRIPT, encoding="utf-8") as f:
+        tuning_text = f.read()
+    with open(EVIDENCE_SCRIPT, encoding="utf-8") as f:
+        evidence_text = f.read()
+
+    # Each per-call SSH timeout leaves ~30 s of connect/transport headroom over
+    # the remote 180 s / 120 s bounds, so the wrapper's own guards fire well
+    # before the operator-facing `timeout 630` in the runbook.
+    tuning = ssh_result(
+        run, ssh + [f"root@{ctl}", f"{inner} root@{probe} 'timeout 180 bash -s -- --check'"],
+        tuning_text, timeout=210,
+    )
+    collected = ssh_result(
+        run, ssh + [f"root@{ctl}", f"{inner} root@{probe} 'timeout 120 sh -s'"],
+        evidence_text, timeout=150,
+    )
+
+    evidence = parse_evidence(collected.stdout or "")
+    checks = phase_checks(a.phase, evidence, baseline, tuning, a.max_conntrack_pct)
+    if collected.returncode != 0:
+        add_check(checks, "evidence_collection", False,
+                  f"exit {collected.returncode}: {clip(collected.stderr or '', 500)}")
+
+    report = {
+        "schema": 1,
+        "issue": 28,
+        "phase": a.phase,
+        "metro": a.metro,
+        "via": via,
+        "collected_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "max_conntrack_pct": a.max_conntrack_pct,
+        "baseline": os.path.abspath(a.baseline) if a.baseline else None,
+        "canonical_check": {
+            "exit_code": tuning.returncode,
+            "output": clip((tuning.stderr or "") + (tuning.stdout or "")),
+        },
+        "evidence_exit_code": collected.returncode,
+        "collector_stderr": clip(collected.stderr or ""),
+        "evidence": evidence,
+        "checks": checks,
+        "ok": all(c["ok"] for c in checks),
+    }
+
+    if a.output:
+        try:
+            with open(a.output, "w", encoding="utf-8") as f:
+                json.dump(report, f, indent=2, sort_keys=True)
+                f.write("\n")
+        except OSError as exc:
+            print(f"collect-probe-reboot-evidence: cannot write {a.output}: {exc}", file=sys.stderr)
+            return 2
+
+    for c in checks:
+        print(f"{'ok  ' if c['ok'] else 'FAIL'} {c['name']}: {c['detail']}")
+    print(f"{'ok  ' if report['ok'] else 'FAIL'} {a.metro} {a.phase}"
+          + (f" (report: {a.output})" if a.output else ""))
+    return 0 if report["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

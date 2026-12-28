@@ -1,0 +1,33 @@
+# The Pingmesh Agent, one per Probe. `pingmesh agent systemd-unit` prints
+# this file; install it as /etc/systemd/system/pingmesh-agent.service with
+# the binary at /usr/local/bin/pingmesh.
+
+[Unit]
+Description=Pingmesh Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/pingmesh agent run --state-dir /var/lib/pingmesh-agent
+StateDirectory=pingmesh-agent
+Restart=always
+RestartSec=5
+
+# OS-level caps, so a bug in the Agent can't starve its Probe. The Agent
+# needs a small fraction of this at about 360 Pings/s (a Mesh of about 60
+# Probes, two families, four protocols).
+CPUQuota=25%
+MemoryHigh=192M
+MemoryMax=256M
+TasksMax=64
+# Up to 1000 Pings/s, each with a socket open for at most 0.9 s, plus one
+# lasting STAMP socket per peer per family.
+LimitNOFILE=4096
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

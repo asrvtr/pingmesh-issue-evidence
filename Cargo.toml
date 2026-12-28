@@ -1,0 +1,18 @@
+[workspace]
+resolver = "3"
+members = ["crates/export", "crates/agent", "crates/controller", "crates/pingmesh", "crates/testkit", "crates/stamp", "crates/buildinfo"]
+
+[workspace.package]
+edition = "2024"
+version = "0.16.4"
+publish = false
+
+[workspace.dependencies]
+pingmesh-buildinfo = { path = "crates/buildinfo" }
+pingmesh-export = { path = "crates/export" }
+pingmesh-agent = { path = "crates/agent" }
+pingmesh-controller = { path = "crates/controller" }
+pingmesh-testkit = { path = "crates/testkit" }
+pingmesh-stamp = { path = "crates/stamp" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

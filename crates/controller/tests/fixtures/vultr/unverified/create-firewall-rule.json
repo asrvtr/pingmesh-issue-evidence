@@ -1,0 +1,14 @@
+{
+ "firewall_rule": {
+  "id": 5,
+  "type": "v4",
+  "ip_type": "v4",
+  "action": "accept",
+  "protocol": "tcp",
+  "port": "7070",
+  "subnet": "203.0.113.10",
+  "subnet_size": 32,
+  "source": "",
+  "notes": "pingmesh: Agent port from the ewr Probe"
+ }
+}

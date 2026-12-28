@@ -1,0 +1,46 @@
+# Builds the static x86-64 Linux binary when a version tag (vX.Y.Z) is pushed and attaches it, with
+# its SHA-256, to a GitHub Release. deploy/upgrade-cluster.sh --release vX.Y.Z downloads that.
+# Cut a release with deploy/cut-release.sh.
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag must match the version in Cargo.toml
+        run: |
+          want="${GITHUB_REF_NAME#v}"
+          have="$(deploy/workspace-version.sh Cargo.toml)"
+          [ "$want" = "$have" ] || { echo "tag $GITHUB_REF_NAME but Cargo.toml says $have"; exit 1; }
+      - name: Toolchain
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
+          rustup target add x86_64-unknown-linux-musl
+      - name: Tests that need no Docker
+        run: |
+          cargo test --workspace --lib --locked
+          python3 -m unittest discover -s deploy/tests
+      - name: Build
+        env:
+          # Embed the tagged commit in the binary (the UI's version banner);
+          # the release artifact runs without a .git directory.
+          PINGMESH_GIT_COMMIT: ${{ github.sha }}
+          PINGMESH_GIT_DIRTY: "false"
+        run: cargo build --release --locked --target x86_64-unknown-linux-musl -p pingmesh
+      - name: Package
+        run: |
+          cp target/x86_64-unknown-linux-musl/release/pingmesh pingmesh-linux-x86_64
+          file pingmesh-linux-x86_64 | grep -Eq 'statically linked|static-pie linked'
+          ./pingmesh-linux-x86_64 agent version
+          sha256sum pingmesh-linux-x86_64 > pingmesh-linux-x86_64.sha256
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" pingmesh-linux-x86_64 pingmesh-linux-x86_64.sha256 \
+            --title "Pingmesh $GITHUB_REF_NAME" --generate-notes

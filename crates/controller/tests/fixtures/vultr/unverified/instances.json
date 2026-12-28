@@ -1,0 +1,116 @@
+{
+ "instances": [
+  {
+   "id": "cb676a46-66fd-4dfb-b839-443f2e6c0b60",
+   "os": "Ubuntu 24.04 LTS x64",
+   "ram": 1024,
+   "disk": 25,
+   "main_ip": "203.0.113.10",
+   "vcpu_count": 1,
+   "region": "ewr",
+   "plan": "vc2-1c-1gb",
+   "date_created": "2026-12-01T10:00:00+00:00",
+   "status": "active",
+   "allowed_bandwidth": 1000,
+   "netmask_v4": "255.255.254.0",
+   "gateway_v4": "203.0.113.1",
+   "power_status": "running",
+   "server_status": "ok",
+   "v6_network": "2001:db8:1000::",
+   "v6_main_ip": "2001:db8:1000:0:5400:4ff:fe00:1",
+   "v6_network_size": 64,
+   "label": "pingmesh-ewr",
+   "internal_ip": "",
+   "kvm": "https://my.vultr.com/subs/vps/novnc/api.php?data=example",
+   "hostname": "pingmesh-ewr",
+   "tags": [
+    "pingmesh"
+   ],
+   "os_id": 2284,
+   "app_id": 0,
+   "image_id": "",
+   "firewall_group_id": "",
+   "features": [
+    "ipv6"
+   ],
+   "user_scheme": "root"
+  },
+  {
+   "id": "4f0f12e5-1f84-404f-aa84-85f431ea5ec2",
+   "os": "Ubuntu 24.04 LTS x64",
+   "ram": 1024,
+   "disk": 25,
+   "main_ip": "0.0.0.0",
+   "vcpu_count": 1,
+   "region": "fra",
+   "plan": "vc2-1c-0.5gb",
+   "date_created": "2026-12-01T10:00:00+00:00",
+   "status": "pending",
+   "allowed_bandwidth": 1000,
+   "netmask_v4": "255.255.254.0",
+   "gateway_v4": "203.0.113.1",
+   "power_status": "stopped",
+   "server_status": "none",
+   "v6_network": "",
+   "v6_main_ip": "",
+   "v6_network_size": 0,
+   "label": "pingmesh-fra",
+   "internal_ip": "",
+   "kvm": "https://my.vultr.com/subs/vps/novnc/api.php?data=example",
+   "hostname": "pingmesh-fra",
+   "tags": [
+    "pingmesh"
+   ],
+   "os_id": 2284,
+   "app_id": 0,
+   "image_id": "",
+   "firewall_group_id": "",
+   "features": [
+    "ipv6"
+   ],
+   "user_scheme": "root"
+  },
+  {
+   "id": "9b0e5f43-58a0-4a65-9f7e-2a0b0d8e1c11",
+   "os": "Ubuntu 24.04 LTS x64",
+   "ram": 1024,
+   "disk": 25,
+   "main_ip": "203.0.113.30",
+   "vcpu_count": 1,
+   "region": "ams",
+   "plan": "vc2-1c-1gb",
+   "date_created": "2026-12-01T10:00:00+00:00",
+   "status": "active",
+   "allowed_bandwidth": 1000,
+   "netmask_v4": "255.255.254.0",
+   "gateway_v4": "203.0.113.1",
+   "power_status": "running",
+   "server_status": "ok",
+   "v6_network": "2001:db8:1000::",
+   "v6_main_ip": "2001:db8:3000::1",
+   "v6_network_size": 64,
+   "label": "web-1",
+   "internal_ip": "",
+   "kvm": "https://my.vultr.com/subs/vps/novnc/api.php?data=example",
+   "hostname": "web-1",
+   "tags": [
+    "web"
+   ],
+   "os_id": 2284,
+   "app_id": 0,
+   "image_id": "",
+   "firewall_group_id": "",
+   "features": [
+    "ipv6"
+   ],
+   "user_scheme": "root"
+  }
+ ],
+ "meta": {
+  "total": 3,
+  "links": {
+   "next": "",
+   "prev": ""
+  }
+ }
+}

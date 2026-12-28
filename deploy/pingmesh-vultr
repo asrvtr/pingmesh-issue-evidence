@@ -1,0 +1,1288 @@
+#!/usr/bin/env python3
+"""pingmesh-vultr: provision Pingmesh Probe and Controller VMs on Vultr.
+
+Python 3.9+, standard library only. Reads the API key from VULTR_API_KEY.
+
+    pingmesh-vultr keygen                      make the Controllers' SSH key pair
+    pingmesh-vultr regions                     public Metros, plans and prices
+    pingmesh-vultr controllers --admin-cidr IP create the two Controller VMs
+    pingmesh-vultr up --global                 a Probe in every public Metro
+    pingmesh-vultr up --continent europe       ... or one continent
+    pingmesh-vultr up --metro nrt              ... or just one Metro (adds to the fleet)
+    pingmesh-vultr up --interactive            ... or pick from a list
+    pingmesh-vultr status | inventory | push | down | user-data
+
+`up` is idempotent: it creates only the Metros that have no Probe yet, then
+writes <out>/inventory.csv (the Controllers' CSV Inventory, ADR-0007). Vultr is
+the source of truth (instances are found by tag), so there is no local state.
+It then copies the inventory to the installed Controllers, so new Probes join the Mesh by
+themselves (`--no-push` skips that; `push` does only that).
+Run any command with --help for its options, and see README.md for the whole
+install, step by step.
+"""
+
+import argparse
+import base64
+import csv
+import hashlib
+import io
+import ipaddress
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+API_URL = "https://api.vultr.com/v2"
+PROBE_TAG = "pingmesh"
+CONTROLLER_TAG = "pingmesh-controller"
+DEFAULT_OUT = "pingmesh-deploy"
+DEFAULT_CONTROLLER_METROS = ["ewr", "fra"]  # spec: the Primary is the first
+DEFAULT_OS_NAME = "Ubuntu 24.04 LTS x64"
+FALLBACK_OS_ID = 2284  # that image's id, if /os cannot be read
+# Plan types with shared vCPUs. The same rule the Controller's own Vultr
+# adapter uses (crates/controller/src/vultr.rs): anything else, including a
+# type we do not know yet, is never chosen.
+SHARED_CPU_TYPES = {"vc2", "vhf", "vhp"}
+# What a Controller runs (ClickHouse + the web UI) needs more than a Probe.
+# Vultr refuses to create Ubuntu 24.04 on a plan with less than 1000 MB of memory ("requires a
+# plan with at least 1000 MB memory"), so a Probe's plan is the cheapest one with at least this.
+# --min-ram raises or lowers it.
+PROBE_MIN_RAM_MB = 1000
+CONTROLLER_MIN_VCPU = 4
+CONTROLLER_MIN_RAM_MB = 8192
+CSV_COLUMNS = ["metro", "ipv4", "ipv6"]
+HTTP_PORT = 8080
+# Probe kernel tuning: one script shared with the Controller's cloud-init and
+# deploy/install-probe-tuning, so new and existing Probes cannot drift.
+PROBE_TUNING_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "probe-tuning.sh")
+PROBE_TUNING_PATH = "/usr/local/sbin/pingmesh-probe-tuning"
+SSH_PORT = 22
+
+
+class Fatal(Exception):
+    """A problem to report to the person running the tool, without a traceback."""
+
+
+class WaitTimeout(Fatal):
+    """Some VMs were not up in time. The VMs exist; `up` still records the ones that are."""
+
+
+# --------------------------------------------------------------------------
+# The Vultr API
+# --------------------------------------------------------------------------
+
+
+class Api:
+    """The few Vultr API v2 calls we need, with retries and paging."""
+
+    def __init__(self, base=API_URL, key=None, sleep=time.sleep):
+        self.base = base.rstrip("/")
+        self.key = key
+        self.sleep = sleep
+
+    def request(self, method, path, params=None, body=None, auth=True):
+        url = self.base + path
+        if params:
+            url += "?" + urllib.parse.urlencode(params, doseq=True)
+        headers = {"User-Agent": "pingmesh-vultr/1", "Accept": "application/json"}
+        if auth:
+            if not self.key:
+                raise Fatal("VULTR_API_KEY is not set (Vultr portal: Account > API)")
+            headers["Authorization"] = "Bearer " + self.key
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode()
+            headers["Content-Type"] = "application/json"
+        for attempt in range(6):
+            req = urllib.request.Request(url, data=data, method=method, headers=headers)
+            try:
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    text = resp.read().decode()
+                    return json.loads(text) if text.strip() else {}
+            except urllib.error.HTTPError as e:
+                text = e.read().decode(errors="replace")
+                if e.code in (429, 500, 502, 503, 504) and attempt < 5:
+                    wait = e.headers.get("Retry-After")
+                    self.sleep(float(wait) if wait and wait.isdigit() else 2**attempt)
+                    continue
+                raise Fatal(self._describe(method, path, e.code, text))
+            except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+                if attempt < 5:
+                    self.sleep(2**attempt)
+                    continue
+                raise Fatal(f"{method} {path}: cannot reach {self.base}: {e}")
+        raise Fatal(f"{method} {path}: gave up after retries")
+
+    @staticmethod
+    def _describe(method, path, code, text):
+        try:
+            msg = json.loads(text).get("error") or text
+        except ValueError:
+            msg = text.strip()[:300]
+        hint = ""
+        if code in (401, 403):
+            hint = (
+                "\n  Check VULTR_API_KEY, and that this machine's public IP is allowed under"
+                "\n  Account > API > Access Control (Vultr refuses keys from other addresses)."
+            )
+        return f"Vultr API {method} {path}: HTTP {code}: {msg}{hint}"
+
+    def paged(self, path, field, params=None, auth=True):
+        """Every item of a listing, following `meta.links.next`."""
+        params = dict(params or {}, per_page=500)
+        items = []
+        for _ in range(200):
+            page = self.request("GET", path, params, auth=auth)
+            items += page.get(field) or []
+            nxt = ((page.get("meta") or {}).get("links") or {}).get("next")
+            if not nxt:
+                return items
+            params["cursor"] = nxt
+        raise Fatal(f"GET {path}: the listing never ended")
+
+
+# --------------------------------------------------------------------------
+# Metros, plans, selection
+# --------------------------------------------------------------------------
+
+
+def plan_price(plan, region):
+    """Monthly price of `plan` in `region`, in dollars (a region may price it differently)."""
+    cost = (plan.get("location_cost") or {}).get(region)
+    if isinstance(cost, dict) and cost.get("monthly_cost") is not None:
+        return float(cost["monthly_cost"])
+    return float(plan.get("monthly_cost") or 0)
+
+
+def qualifying_plans(plans, region, min_vcpu=0, min_ram=0):
+    """Shared-CPU plans with a public IPv4 address, available in `region`.
+
+    IPv6-only plans (id ends in -v6) are out because every Probe needs both
+    families; the free-tier plan is out because it cannot host a fleet.
+    """
+    return [
+        p
+        for p in plans
+        if p.get("type") in SHARED_CPU_TYPES
+        and not p["id"].endswith(("-v6", "-free"))
+        and region in (p.get("locations") or [])
+        and int(p.get("vcpu_count") or 0) >= min_vcpu
+        and int(p.get("ram") or 0) >= min_ram
+    ]
+
+
+def choose_plan(plans, region, pin=None, min_vcpu=0, min_ram=0):
+    """The plan for `region`: the pin if given, else the cheapest (ties: less memory, then id).
+
+    A pin is an explicit override (ADR: "a plan pinned for a Metro overrides the rule"), so it
+    may be any plan Vultr offers in that Metro, shared-CPU or not, except an IPv6-only one:
+    every Probe needs a public IPv4 address. Some Metros have no shared-CPU plan at all (Milan,
+    `mxp`, at the time of writing); pinning is how to get a Probe there.
+    """
+    if pin:
+        for p in plans:
+            if p["id"] == pin and region in (p.get("locations") or []) and not pin.endswith("-v6"):
+                return p
+        raise Fatal(
+            f"plan {pin} is not available in {region}, or is IPv6-only "
+            f"(see the plans offered there in the Vultr portal)"
+        )
+    ok = qualifying_plans(plans, region, min_vcpu, min_ram)
+    if not ok:
+        return None
+    return min(ok, key=lambda p: (plan_price(p, region), int(p.get("ram") or 0), p["id"]))
+
+
+def norm(s):
+    return re.sub(r"[^a-z0-9]", "", s.lower())
+
+
+def split_list(values):
+    """['a,b', 'c'] -> ['a', 'b', 'c'] (for repeatable, comma-separated flags)."""
+    return [x.strip() for v in values or [] for x in v.split(",") if x.strip()]
+
+
+def region_order(regions):
+    """Regions in the order we list and write them: by continent, then city."""
+    return sorted(regions, key=lambda r: (r["continent"], r["city"], r["id"]))
+
+
+def pick_regions(regions, *, use_global, metros, continents, exclude):
+    """The region ids a command selects: union of the selectors, minus `exclude`."""
+    by_id = {r["id"]: r for r in regions}
+    chosen = set()
+    if use_global:
+        chosen |= set(by_id)
+    for m in metros:
+        if m not in by_id:
+            raise Fatal(
+                f"unknown Metro {m!r}; the public Metros are: {', '.join(sorted(by_id))}\n"
+                "  (a site that is not public is added to inventory.csv by hand, see README.md)"
+            )
+        chosen.add(m)
+    known = {norm(r["continent"]): r["continent"] for r in regions}
+    for c in continents:
+        if norm(c) not in known:
+            raise Fatal(f"unknown continent {c!r}; choose from: {', '.join(sorted(known.values()))}")
+        chosen |= {r["id"] for r in regions if norm(r["continent"]) == norm(c)}
+    for m in exclude:
+        if m not in by_id:
+            raise Fatal(f"--exclude: unknown Metro {m!r}")
+        chosen.discard(m)
+    return [r["id"] for r in region_order(regions) if r["id"] in chosen]
+
+
+def parse_picks(text, ordered):
+    """Reads an interactive answer such as '1 3 5-8 europe fra all' against the numbered
+    list `ordered` (region dicts); returns region ids, in list order."""
+    picked = set()
+    by_id = {r["id"]: r for r in ordered}
+    for tok in re.split(r"[,\s]+", text.strip()):
+        if not tok:
+            continue
+        t = tok.lower()
+        if t == "all":
+            picked |= set(by_id)
+        elif re.fullmatch(r"\d+", t):
+            n = int(t)
+            if not 1 <= n <= len(ordered):
+                raise Fatal(f"{tok}: there is no item {n}")
+            picked.add(ordered[n - 1]["id"])
+        elif re.fullmatch(r"\d+-\d+", t):
+            a, b = (int(x) for x in t.split("-"))
+            if not 1 <= a <= b <= len(ordered):
+                raise Fatal(f"{tok}: out of range 1-{len(ordered)}")
+            picked |= {ordered[i - 1]["id"] for i in range(a, b + 1)}
+        elif t in by_id:
+            picked.add(t)
+        else:
+            hits = {r["id"] for r in ordered if norm(r["continent"]) == norm(t)}
+            if not hits:
+                raise Fatal(f"{tok!r}: not a number, Metro id or continent")
+            picked |= hits
+    return [r["id"] for r in ordered if r["id"] in picked]
+
+
+def interactive_pick(regions, plans, stdin=sys.stdin, stdout=sys.stdout):
+    ordered = region_order(regions)
+    print("Public Vultr Metros:\n", file=stdout)
+    last = None
+    for i, r in enumerate(ordered, 1):
+        if r["continent"] != last:
+            last = r["continent"]
+            print(f"  {last}", file=stdout)
+        p = choose_plan(plans, r["id"], None, 0, PROBE_MIN_RAM_MB)
+        price = f"${plan_price(p, r['id']):.2f}/mo" if p else "no plan"
+        print(f"   {i:3}. {r['id']:4} {r['city']:<16} {price}", file=stdout)
+    print(
+        "\nPick Metros: numbers (1 4 7), ranges (1-9), ids (fra nrt), continents "
+        "(europe), or 'all'.",
+        file=stdout,
+    )
+    print("Selection> ", end="", file=stdout, flush=True)
+    line = stdin.readline()
+    if not line.strip():
+        raise Fatal("nothing selected")
+    return parse_picks(line, ordered)
+
+
+# --------------------------------------------------------------------------
+# SSH keys and cloud-init
+# --------------------------------------------------------------------------
+
+PUBKEY = re.compile(r"^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp\d+|sk-[a-z0-9@.-]+) [A-Za-z0-9+/=]+( [^'\"\\\n]*)?$")
+
+
+def read_pubkeys(paths):
+    """The public keys (one per non-comment line) in `paths`; refuses anything that is
+    not a public key (most likely a private key given by mistake)."""
+    keys = []
+    for path in paths:
+        try:
+            with open(os.path.expanduser(path)) as f:
+                text = f.read()
+        except OSError as e:
+            raise Fatal(f"cannot read {path}: {e}")
+        if "PRIVATE KEY" in text:
+            raise Fatal(f"{path} is a PRIVATE key; pass the .pub file")
+        found = 0
+        for line in text.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if not PUBKEY.match(line):
+                raise Fatal(f"{path}: not an SSH public key line: {line[:40]!r}")
+            if line not in keys:
+                keys.append(line)
+            found += 1
+        if not found:
+            raise Fatal(f"{path} holds no public key")
+    return keys
+
+
+def key_name(pub):
+    return "pingmesh-" + hashlib.sha256(pub.split()[1].encode()).hexdigest()[:8]
+
+
+def ensure_vultr_keys(api, keys, say=print):
+    """Registers each public key in the Vultr account (once) and returns their ids."""
+    existing = {}
+    for k in api.paged("/ssh-keys", "ssh_keys"):
+        body = (k.get("ssh_key") or "").split()
+        if len(body) >= 2:
+            existing[body[1]] = k["id"]
+    ids = []
+    for pub in keys:
+        blob = pub.split()[1]
+        if blob not in existing:
+            made = api.request("POST", "/ssh-keys", body={"name": key_name(pub), "ssh_key": pub})
+            existing[blob] = made["ssh_key"]["id"]
+            say(f"  registered SSH key {key_name(pub)} in your Vultr account")
+        ids.append(existing[blob])
+    return ids
+
+
+def probe_tuning_script():
+    """The Probe kernel tuning script, also embedded by the Controller's cloud-init."""
+    with open(PROBE_TUNING_SCRIPT) as f:
+        return f.read()
+
+
+def cloud_init(keys, probe=True):
+    """cloud-init user data for a new VM.
+
+    - the keys go into root's authorized_keys (Vultr's own `sshkey_id` does the same;
+      this makes the VM right even where that is not applied);
+    - chrony, because Windows are aligned to wall-clock minutes;
+    - nftables, because the Agent's host firewall is nftables (ADR-0006) and the Controller
+      is firewalled with it too;
+    - ufw is switched off: Vultr's stock Ubuntu can ship with it enabled, and two firewalls
+      would both have to accept a packet, so ufw would block the Agent's port even with the
+      Agent's own table allowing it;
+    - Probe VMs also install and run the shared kernel tuning script (conntrack table
+      size/timeouts and TCP/backlog headroom); Controller VMs do not.
+    """
+    lines = [
+        "#cloud-config",
+        "disable_root: false",
+        "ssh_pwauth: false",
+        "package_update: true",
+        "packages:",
+        "  - chrony",
+        "  - nftables",
+        "  - mtr-tiny",
+    ]
+    if probe:
+        lines += [
+            "write_files:",
+            f"  - path: {PROBE_TUNING_PATH}",
+            "    permissions: '0755'",
+            "    content: |",
+        ]
+        for line in probe_tuning_script().splitlines():
+            lines.append(("      " + line) if line else "")
+    lines += [
+        "runcmd:",
+        "  - " + json.dumps("install -d -m 700 /root/.ssh && touch /root/.ssh/authorized_keys"),
+    ]
+    for k in keys:
+        cmd = f"grep -qxF '{k}' /root/.ssh/authorized_keys || echo '{k}' >> /root/.ssh/authorized_keys"
+        lines.append("  - " + json.dumps(cmd))
+    lines += [
+        "  - " + json.dumps("chmod 600 /root/.ssh/authorized_keys"),
+        "  - " + json.dumps("(command -v ufw >/dev/null && ufw --force disable) || true"),
+        "  - " + json.dumps("systemctl enable --now chrony || systemctl enable --now chronyd || true"),
+    ]
+    if probe:
+        lines.append("  - " + json.dumps(PROBE_TUNING_PATH))
+    return "\n".join(lines) + "\n"
+
+
+# --------------------------------------------------------------------------
+# Instances
+# --------------------------------------------------------------------------
+
+
+def clean_ip(v, kind):
+    if not v or v in ("0.0.0.0", "::"):
+        return None
+    try:
+        return str(ipaddress.ip_address(v)) if ipaddress.ip_address(v).version == kind else None
+    except ValueError:
+        return None
+
+
+class Vm:
+    """One of our instances, as the API reports it."""
+
+    def __init__(self, d):
+        self.id = d["id"]
+        self.region = d.get("region", "")
+        self.plan = d.get("plan", "")
+        self.label = d.get("label", "")
+        self.status = d.get("status", "")
+        self.power = d.get("power_status", "")
+        self.ipv4 = clean_ip(d.get("main_ip"), 4)
+        self.ipv6 = clean_ip(d.get("v6_main_ip"), 6)
+
+    @property
+    def up(self):
+        return self.status == "active" and self.power in ("", "running") and self.ipv4 is not None
+
+
+def list_vms(api, tag):
+    items = api.paged("/instances", "instances", {"tag": tag})
+    return [Vm(i) for i in items if tag in (i.get("tags") or [tag])]
+
+
+def create_vm(api, *, region, plan, os_id, label, tag, user_data, key_ids):
+    body = {
+        "region": region,
+        "plan": plan,
+        "os_id": os_id,
+        "label": label,
+        "hostname": label,
+        "tags": [tag],
+        "enable_ipv6": True,
+        "backups": "disabled",
+        "activation_email": False,
+        "user_data": base64.b64encode(user_data.encode()).decode(),
+        "sshkey_id": key_ids,
+    }
+    return Vm(api.request("POST", "/instances", body=body)["instance"])
+
+
+class Progress:
+    """Per-VM status rows with a bar, redrawn in place on a terminal (colored, unless NO_COLOR
+    is set or TERM is dumb) and printed as plain lines when output is a file or a pipe."""
+
+    WIDTH = 20
+    COLORS = {"queued": "90", "creating": "33", "booting": "36", "ipv6": "34", "ready": "32", "ipv4only": "33"}
+
+    def __init__(self, out, env=None):
+        env = os.environ if env is None else env
+        self.out = out
+        self.tty = bool(getattr(out, "isatty", lambda: False)())
+        self.color = self.tty and "NO_COLOR" not in env and env.get("TERM") != "dumb"
+        enc = (getattr(out, "encoding", None) or "").lower()
+        self.full, self.empty = ("\u2588", "\u2591") if "utf" in enc or not enc else ("#", "-")
+        self.drawn = 0
+        self.last = {}
+
+    def paint(self, code, text):
+        return f"\x1b[{self.COLORS[code]}m{text}\x1b[0m" if self.color else text
+
+    def row(self, label, frac, code, text):
+        n = round(frac * self.WIDTH)
+        bar = self.full * n + self.empty * (self.WIDTH - n)
+        return f"  {label:<6} {self.paint(code, bar)} {self.paint(code, text)}"
+
+    def show(self, rows, summary):
+        """rows: [(label, fraction 0..1, state code, state text)]."""
+        if not self.tty:  # plain: one line per change, so logs stay short
+            for label, frac, code, text in rows:
+                if self.last.get(label) != text:
+                    self.last[label] = text
+                    print(f"  {label}: {text}", file=self.out, flush=True)
+            if self.last.get("") != summary:
+                self.last[""] = summary
+                print(summary, file=self.out, flush=True)
+            return
+        lines = [self.row(*r) for r in rows] + [summary]
+        if self.drawn:
+            self.out.write(f"\x1b[{self.drawn}A")
+        for line in lines:
+            self.out.write(f"\x1b[2K{line}\n")
+        self.out.flush()
+        self.drawn = len(lines)
+
+
+def vm_stage(vm, waited_v6):
+    """(fraction, state code, text) for one VM; `vm` is None before the API lists it."""
+    if vm is None:
+        return 0.0, "queued", "queued"
+    if vm.status != "active":
+        return 0.25, "creating", "creating"
+    if vm.ipv4 is None:
+        return 0.5, "booting", "booting, no address yet"
+    if vm.ipv6:
+        return 1.0, "ready", "ready"
+    if waited_v6:
+        return 1.0, "ipv4only", "ready (IPv4 only)"
+    return 0.8, "ipv6", "waiting for IPv6"
+
+
+def wait_for(api, tag, labels, timeout, v6_grace=90, sleep=time.sleep, now=time.monotonic, out=sys.stdout):
+    """Polls until every VM in `labels` ({instance id: Metro}) is active with an IPv4 address and,
+    for up to `v6_grace` seconds after that, an IPv6 one, showing a status bar for each.
+    The count is over all of them, whether this run created them or they already existed.
+    Returns {id: Vm}; raises on timeout."""
+    deadline = now() + timeout
+    seen_up = {}
+    progress = Progress(out)
+    order = sorted(labels, key=lambda i: (labels[i], i))
+    while True:
+        vms = {v.id: v for v in list_vms(api, tag) if v.id in labels}
+        for i, v in vms.items():
+            if v.up:
+                seen_up.setdefault(i, now())
+        rows, done = [], []
+        for i in order:
+            v = vms.get(i)
+            grace_over = v is not None and v.up and now() - seen_up[i] >= v6_grace
+            frac, code, text = vm_stage(v, grace_over)
+            rows.append((labels[i], frac, code, text))
+            if code in ("ready", "ipv4only"):
+                done.append(i)
+        progress.show(rows, f"  {len(done)}/{len(labels)} ready")
+        if len(done) == len(labels):
+            return vms
+        if now() > deadline:
+            waiting = sorted(labels[i] for i in labels if i not in done)
+            raise WaitTimeout(
+                f"timed out after {timeout}s; still waiting for: {', '.join(waiting)}. "
+                "They exist: run `pingmesh-vultr inventory` once they are active."
+            )
+        sleep(10)
+
+
+# --------------------------------------------------------------------------
+# The CSV Inventory (what the Controllers read; ADR-0007)
+# --------------------------------------------------------------------------
+
+
+def read_inventory(path):
+    """(columns, rows) of an existing inventory.csv, or ([], []) if there is none.
+    Comment lines are dropped; every column is kept, so hand-added rows (a non-public
+    site with name, continent and coordinates) survive a rewrite."""
+    if not os.path.exists(path):
+        return [], []
+    with open(path) as f:
+        text = f.read()
+    lines = [l for l in text.splitlines() if l.strip() and not l.lstrip().startswith("#")]
+    rdr = csv.DictReader(lines, skipinitialspace=True)
+    return list(rdr.fieldnames or []), [{k: (v or "").strip() for k, v in r.items()} for r in rdr]
+
+
+def write_inventory(path, updates, remove=(), order=None):
+    """Merges `updates` ({metro: (ipv4, ipv6)}) into the CSV at `path`, drops `remove`d
+    metros, and writes it with the rows ordered by `order` (a list of metro ids, others last)."""
+    cols, rows = read_inventory(path)
+    cols = cols + [c for c in CSV_COLUMNS if c not in cols]
+    by_metro = {r["metro"]: r for r in rows if r.get("metro")}
+    for metro, (v4, v6) in updates.items():
+        row = by_metro.setdefault(metro, {})
+        row.update(metro=metro, ipv4=v4 or "", ipv6=v6 or "")
+    for metro in remove:
+        by_metro.pop(metro, None)
+    rank = {m: i for i, m in enumerate(order or [])}
+    ordered = sorted(by_metro.values(), key=lambda r: (rank.get(r["metro"], len(rank)), r["metro"]))
+    buf = io.StringIO()
+    w = csv.DictWriter(buf, fieldnames=cols, lineterminator="\n", extrasaction="ignore")
+    w.writeheader()
+    for r in ordered:
+        w.writerow({c: r.get(c, "") for c in cols})
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(buf.getvalue())
+    os.replace(tmp, path)
+    return len(ordered)
+
+
+# --------------------------------------------------------------------------
+# Controller files: config and firewall
+# --------------------------------------------------------------------------
+
+
+def norm_cidr(text):
+    try:
+        return str(ipaddress.ip_network(text.strip(), strict=False))
+    except ValueError:
+        raise Fatal(f"{text!r} is not an IP address or CIDR range")
+
+
+def norm_allowed_host(text):
+    """A bare host name accepted by the Controller's [http] allowed_hosts."""
+    h = text.strip()
+    if (not h or "://" in h or "/" in h or "@" in h or ":" in h
+            or any(c.isspace() for c in h)):
+        raise Fatal(f"--allowed-host {text!r}: must be a bare host name (no scheme, port or path)")
+    return h
+
+
+def controller_toml(primary, controller_ips, admin_cidrs, allowed_hosts=()):
+    q = lambda xs: "[" + ", ".join(json.dumps(str(x)) for x in xs) + "]"
+    allowed = ""
+    if allowed_hosts:
+        allowed = (
+            "# DNS names operators reach the UI under: trusted in Host by the same-origin guard (ADR-0012).\n"
+            f"allowed_hosts = {q(allowed_hosts)}\n"
+        )
+    return f"""\
+# Generated by pingmesh-vultr. Reference for every key: crates/controller/src/config.rs.
+# Query deadlines, exact-ID KILL cleanup, safe UI errors and the mandatory
+# v0.16.2 rollback key removal are documented in
+# docs/adr/0021-query-deadlines-cancellation-and-safe-errors.md and
+# docs/runbooks/query-lifecycle.md (issue #69).
+# Exactly one Controller has `primary = true`: only it creates Probes' config, installs Agents,
+# upgrades them, records Transitions and sends alerts. To move the role, see README.md.
+primary = {str(primary).lower()}
+
+[http]
+# The UI has no login. The Controller's firewall lets only the admin ranges reach this port.
+bind = "0.0.0.0:{HTTP_PORT}"
+{allowed}# Query-lifecycle / safe-UI defaults (issue #69, ADR-0021). All keys are
+# optional; the generated file keeps them commented so defaults apply.
+# Release runs use defaults only unless the owner explicitly tunes.
+# read_timeout_ms = 30000     # GET read deadline / read budget for other interactive GETs
+# slow_request_ms = 5000      # always-on structured slow-request threshold
+# cancel_grace_ms = 250       # time a cancelled GET handler may clean up before a safe 504
+
+[clickhouse]
+url = "http://127.0.0.1:8123"
+database = "pingmesh"
+user = "pingmesh"
+password = "@CLICKHOUSE_PASSWORD@"   # filled in by install-controller.sh
+# Query-lifecycle budgets (issue #69, ADR-0021). Every key is optional; the
+# generated file keeps them commented so defaults apply. Remove EVERY new key
+# (also in [http]/[triage]) before starting v0.16.2 because all config structs
+# use deny_unknown_fields; see docs/runbooks/query-lifecycle.md.
+# connect_timeout_ms = 2000
+# read_timeout_ms = 120000        # background/collector/alert/warm and reads in POST handlers
+# write_timeout_ms = 120000       # INSERT / ordinary writes
+# ddl_timeout_ms = 300000         # ALTER / schema DDL
+# migration_timeout_ms = 21600000 # 6 h finite server backstop for whole-table partition copy
+# slow_query_ms = 1000            # always-on structured slow-query threshold
+# cancel_timeout_ms = 2000        # bounded exact-ID KILL cleanup budget (reads only)
+#
+# Budget mapping: narrowed 24h /triage and /api/episodes use
+# [triage] day_timeout_ms; ?read=every-pair uses every_pair_timeout_ms; other
+# interactive GETs use [http] read_timeout_ms; background/collector/alert/
+# transition/warm reads and reads inside POST handlers use clickhouse
+# read_timeout_ms; writes write_timeout_ms; DDL ddl_timeout_ms; schema-
+# migration partition copies migration_timeout_ms; KILL has its own budget.
+# GET handlers return a safe 504 after http.cancel_grace_ms; mutating POSTs
+# are exempt from the GET handler deadline, keep per-statement deadlines and
+# never KILL writes/DDL/migrations on disconnect. A 6 h migration copy is
+# never KILLed; a retry waits boundedly for its exact query_id and fails
+# startup safely if the copy is still active.
+
+[triage]
+# The 24h Triage read budgets (issue #69, ADR-0021). Optional; commented so
+# defaults apply. The 25000 hard default is deliberately above the <=10 s
+# release target (aim <=8 s); tighten only with owner-approved production
+# evidence.
+# day_timeout_ms = 25000          # hard GET deadline for narrowed 24h Triage
+# every_pair_timeout_ms = 60000   # separate ?read=every-pair oracle budget
+
+[ssh]
+identity_file = "/etc/pingmesh/id_ed25519"
+known_hosts_file = "/var/lib/pingmesh/known_hosts"
+# A new Probe's host key is trusted the first time it is seen, and refused if it ever changes.
+host_key_checking = "accept-new"
+
+[fleet]
+inventory = "csv"
+inventory_csv = "/etc/pingmesh/inventory.csv"
+ssh_user = "root"
+agent_tcp_port = 7070
+agent_udp_port = 7071
+firewall = "host"   # each Probe's Agent applies nftables rules from the config pushed to it
+# SSH to every Probe is open to these (both Controllers, both address families) ...
+controller_ips = {q(controller_ips)}
+# ... and to these (operators). Probes refuse SSH from anywhere else.
+admin_cidrs = {q(admin_cidrs)}
+
+# [alerts]
+# base_url = "http://{{this controller}}:{HTTP_PORT}"
+# [[alerts.webhooks]]
+# name = "ops"
+# url = "https://hooks.slack.com/services/..."
+# format = "slack"
+"""
+
+
+def controller_nft(admin_cidrs):
+    v4 = [c for c in admin_cidrs if ":" not in c]
+    v6 = [c for c in admin_cidrs if ":" in c]
+
+    def s(name, kind, items):
+        el = f" elements = {{ {', '.join(items)} }};" if items else ""
+        return f"  set {name} {{ type {kind}; flags interval; auto-merge;{el} }}\n"
+
+    return f"""\
+# Generated by pingmesh-vultr. The Controller's inbound firewall: drop everything except
+# ICMP, replies to its own connections, and SSH and the web UI from the admin ranges.
+# Loaded at boot by pingmesh-controller-firewall.service; replacing the table is atomic.
+add table inet pingmesh_controller
+delete table inet pingmesh_controller
+table inet pingmesh_controller {{
+{s("admin4", "ipv4_addr", v4)}{s("admin6", "ipv6_addr", v6)}  chain input {{
+    type filter hook input priority filter; policy drop;
+    ct state established,related accept
+    iif lo accept
+    meta l4proto icmp accept
+    meta l4proto ipv6-icmp accept
+    tcp dport {{ {SSH_PORT}, {HTTP_PORT} }} ip saddr @admin4 accept
+    tcp dport {{ {SSH_PORT}, {HTTP_PORT} }} ip6 saddr @admin6 accept
+  }}
+}}
+"""
+
+
+# --------------------------------------------------------------------------
+# Commands
+# --------------------------------------------------------------------------
+
+
+class Ctx:
+    """What every command shares: the API, the output directory and the streams."""
+
+    def __init__(self, args, api, stdin=sys.stdin, stdout=sys.stdout, run=subprocess.run):
+        self.args, self.api, self.stdin, self.stdout, self.run = args, api, stdin, stdout, run
+        self.out = args.out
+        self.inventory_path = os.path.join(self.out, "inventory.csv")
+
+    def say(self, *a):
+        print(*a, file=self.stdout, flush=True)
+
+    def confirm(self, question):
+        if self.args.yes:
+            return True
+        if not self.stdin.isatty():
+            raise Fatal("refusing to change anything without confirmation; pass --yes")
+        print(f"{question} [y/N] ", end="", file=self.stdout, flush=True)
+        return self.stdin.readline().strip().lower() in ("y", "yes")
+
+    def regions(self):
+        return self.api.paged("/regions", "regions", auth=False)
+
+    def plans(self):
+        return self.api.paged("/plans", "plans", {"type": "all"}, auth=False)
+
+    def os_id(self):
+        if self.args.os_id:
+            return self.args.os_id
+        try:
+            for o in self.api.paged("/os", "os", auth=False):
+                if o.get("name") == DEFAULT_OS_NAME:
+                    return o["id"]
+        except Fatal:
+            pass
+        return FALLBACK_OS_ID
+
+    def keys(self, role):
+        """Public keys to install on a `role` VM. Operators' keys (--admin-key) go on every
+        VM; the Controllers' key goes on Probes only, from --controller-key or the pair that
+        `keygen` made."""
+        paths = list(self.args.admin_key or [])
+        if role == "probe":
+            default = os.path.join(self.out, "keys", "id_ed25519.pub")
+            if self.args.controller_key:
+                paths += self.args.controller_key
+            elif os.path.exists(default):
+                paths.append(default)
+            else:
+                raise Fatal(
+                    "no Controller SSH key: run `pingmesh-vultr keygen` first, or pass "
+                    "--controller-key FILE.pub (the Controllers log in to Probes with it)"
+                )
+        if not paths:
+            raise Fatal(
+                "no SSH key to install: pass --admin-key FILE.pub (your own public key)"
+            )
+        return read_pubkeys(paths)
+
+
+def cmd_keygen(ctx):
+    d = os.path.join(ctx.out, "keys")
+    priv = os.path.join(d, "id_ed25519")
+    if os.path.exists(priv) and not ctx.args.force:
+        raise Fatal(f"{priv} exists; pass --force to replace it (Probes already built keep the old key)")
+    if not shutil.which("ssh-keygen"):
+        raise Fatal("ssh-keygen not found (install the OpenSSH client)")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    for p in (priv, priv + ".pub"):
+        if os.path.exists(p):
+            os.remove(p)
+    subprocess.run(
+        ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "pingmesh-controller", "-f", priv],
+        check=True,
+    )
+    ctx.say(f"Wrote {priv} and {priv}.pub")
+    ctx.say("The private key goes to both Controllers (install-controller.sh copies it) and nowhere")
+    ctx.say("else. Keep it out of version control.")
+
+
+def probe_plan_for(ctx, plans, metro):
+    a = ctx.args
+    pins = {}
+    for item in split_list(a.plan):
+        if "=" in item:
+            m, p = item.split("=", 1)
+            pins[m] = p
+        else:
+            pins["*"] = item
+    min_ram = PROBE_MIN_RAM_MB if a.min_ram is None else a.min_ram
+    return choose_plan(plans, metro, pins.get(metro) or pins.get("*"), 0, min_ram)
+
+
+def cmd_regions(ctx):
+    plans = ctx.plans()
+    ctx.say(f"{'id':5}{'city':17}{'continent':15}{'Probe plan':20}{'$/mo':>7}   Controller plan")
+    for r in region_order(ctx.regions()):
+        p = choose_plan(plans, r["id"], None, 0, PROBE_MIN_RAM_MB)
+        c = choose_plan(plans, r["id"], None, CONTROLLER_MIN_VCPU, CONTROLLER_MIN_RAM_MB)
+        ctx.say(
+            f"{r['id']:5}{r['city']:17}{r['continent']:15}"
+            f"{(p['id'] if p else '-'):20}{('%.2f' % plan_price(p, r['id'])) if p else '-':>7}   "
+            + (f"{c['id']} (${plan_price(c, r['id']):.2f})" if c else "-")
+        )
+
+
+def selection(ctx, regions, plans):
+    a = ctx.args
+    metros = split_list(a.metro)
+    continents = split_list(a.continent)
+    exclude = split_list(a.exclude)
+    if a.interactive or not (a.use_global or metros or continents):
+        if not a.interactive and not ctx.stdin.isatty():
+            raise Fatal(
+                "say which Metros: --global, --continent NAME, --metro ID[,ID], or --interactive"
+            )
+        picked = interactive_pick(regions, plans, ctx.stdin, ctx.stdout)
+        metros += picked
+    return pick_regions(
+        regions, use_global=a.use_global, metros=metros, continents=continents, exclude=exclude
+    )
+
+
+def cmd_up(ctx):
+    a = ctx.args
+    regions, plans = ctx.regions(), ctx.plans()
+    wanted = selection(ctx, regions, plans)
+    if not wanted:
+        raise Fatal("no Metros selected")
+    have = {v.region: v for v in list_vms(ctx.api, a.tag)}
+    todo, skipped = [], []
+    for m in wanted:
+        if m in have:
+            continue
+        plan = probe_plan_for(ctx, plans, m)
+        (todo if plan else skipped).append((m, plan))
+    ctx.say(f"{len(wanted)} Metro(s) selected: {len(have.keys() & set(wanted))} already have a Probe, "
+            f"{len(todo)} to create" + (f", {len(skipped)} skipped" if skipped else ""))
+    for m, _ in skipped:
+        ctx.say(f"  skipped {m}: no shared-CPU IPv4 plan is available there")
+    total = 0.0
+    for m, p in todo:
+        total += plan_price(p, m)
+        ctx.say(f"  create {m:5} {p['id']:20} ${plan_price(p, m):.2f}/mo")
+    if todo:
+        ctx.say(f"Estimated cost of the new Probes: about ${total:.2f}/month (Vultr bills hourly, capped monthly)")
+    total_after = len(have) + len(todo)
+    if total_after < 2:
+        ctx.say("Note: a Mesh needs at least two Probes before any cell appears.")
+    if a.dry_run:
+        ctx.say("Dry run: nothing created.")
+        return
+    created = {}
+    if todo:
+        keys = ctx.keys("probe")
+        if not ctx.confirm(f"Create {len(todo)} VM(s) in your Vultr account?"):
+            raise Fatal("cancelled")
+        key_ids = ensure_vultr_keys(ctx.api, keys, ctx.say)
+        os_id, ud = ctx.os_id(), cloud_init(keys)
+        for m, p in todo:
+            vm = create_vm(
+                ctx.api, region=m, plan=p["id"], os_id=os_id, label=f"{a.tag}-{m}",
+                tag=a.tag, user_data=ud, key_ids=key_ids,
+            )
+            created[vm.id] = vm
+            ctx.say(f"  created {m} ({vm.id})")
+    # Every VM of this run, new or already there (an earlier run may have stopped before they
+    # were up), so the count and the bars cover all of them.
+    labels = {v.id: m for m, v in have.items() if m in wanted}
+    labels.update({v.id: v.region for v in created.values()})
+    timed_out = None
+    if labels:
+        ctx.say("Waiting for the VMs to come up ...")
+        try:
+            wait_for(ctx.api, a.tag, labels, a.timeout, sleep=ctx.api.sleep, out=ctx.stdout)
+        except WaitTimeout as e:
+            # The VMs that are up are still good: record them, then report the slow ones.
+            timed_out = e
+    write_fleet_inventory(ctx, regions)
+    push_inventory(ctx)
+    if timed_out:
+        ctx.say("\nThe VMs above that are ready are recorded. Re-run this same command later (it creates")
+        ctx.say("nothing twice) or `pingmesh-vultr inventory` to add the slow ones once they are active.")
+        raise timed_out
+    if not installed_controllers(ctx.out):
+        ctx.say("\nNext: install the Controllers (README step 6), which also sends them this inventory:")
+        ctx.say(f"  deploy/install-controller.sh {ctx.out} <metro>")
+
+
+def write_fleet_inventory(ctx, regions):
+    vms = [v for v in list_vms(ctx.api, ctx.args.tag)]
+    order = [r["id"] for r in region_order(regions)]
+    updates, bad = {}, []
+    for v in vms:
+        if v.up:
+            updates[v.region] = (v.ipv4, v.ipv6)
+        else:
+            bad.append(v.region)
+    for m in bad:
+        ctx.say(f"  warning: {m} has no address yet, left out of the inventory")
+    n = write_inventory(ctx.inventory_path, updates, order=order)
+    ctx.say(f"Wrote {ctx.inventory_path} ({n} Metros)")
+    missing6 = [m for m, (_, v6) in updates.items() if not v6]
+    if missing6:
+        ctx.say(f"  note: no IPv6 yet for {', '.join(sorted(missing6))} (they are IPv4-only until "
+                "you re-run `pingmesh-vultr inventory`)")
+
+
+INSTALLER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "install-controller.sh")
+
+
+def installed_controllers(out):
+    """Controllers install-controller.sh has installed (it leaves <out>/controllers/<metro>/installed)."""
+    root = os.path.join(out, "controllers")
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return []
+    return [m for m in names if os.path.exists(os.path.join(root, m, "installed"))]
+
+
+def push_inventory(ctx):
+    """Copies inventory.csv to every installed Controller, so new Probes join the Mesh without a
+    manual step: each Controller re-reads it every 5 minutes and the Primary installs the Agents.
+    A Controller that cannot be reached is reported, never fatal (the Probes exist either way)."""
+    a = ctx.args
+    if getattr(a, "no_push", False) or a.dry_run:
+        return
+    metros = installed_controllers(ctx.out)
+    if not metros:
+        ctx.say("No installed Controllers found under %s/controllers, so nothing was pushed "
+                "(install-controller.sh sends inventory.csv when it installs them)." % ctx.out)
+        return
+    failed = []
+    for m in metros:
+        ctx.say(f"Pushing inventory.csv to the {m} Controller ...")
+        cmd = [INSTALLER, ctx.out, m, "--inventory-only"]
+        if getattr(a, "ssh_identity", None):
+            cmd += ["--ssh-identity", a.ssh_identity]
+        try:
+            ok = ctx.run(cmd).returncode == 0
+        except OSError as e:
+            ctx.say(f"  could not run {INSTALLER}: {e}")
+            ok = False
+        if not ok:
+            failed.append(m)
+    if failed:
+        ctx.say("\nCould not push to: " + ", ".join(failed) + ". Probes are created and recorded; push by hand:")
+        for m in failed:
+            ctx.say(f"  deploy/install-controller.sh {ctx.out} {m} --inventory-only")
+        ctx.say("Both Controllers must have the same inventory.csv.")
+    else:
+        ctx.say("Both Controllers now have the new inventory. Within about 5 minutes the Primary "
+                "installs the Agents on the new Probes and they join the Mesh.")
+
+
+def cmd_push(ctx):
+    if not os.path.exists(ctx.inventory_path):
+        raise Fatal(f"{ctx.inventory_path} not found: run `up` or `inventory` first")
+    push_inventory(ctx)
+
+
+def cmd_inventory(ctx):
+    a = ctx.args
+    manual = bool(a.add or a.remove)
+    updates, remove = {}, []
+    for item in split_list(a.add):
+        m, _, addrs = item.partition("=")
+        parts = addrs.split("+") if addrs else []
+        if not m or not parts:
+            raise Fatal(f"--add {item!r}: use METRO=IPV4 or METRO=IPV4+IPV6")
+        v4 = clean_ip(parts[0], 4)
+        v6 = clean_ip(parts[1], 6) if len(parts) > 1 else None
+        if not v4 or (len(parts) > 1 and not v6):
+            raise Fatal(f"--add {item!r}: bad address")
+        updates[m] = (v4, v6)
+    remove = split_list(a.remove)
+    if manual:
+        n = write_inventory(ctx.inventory_path, updates, remove)
+        ctx.say(f"Wrote {ctx.inventory_path} ({n} Metros)")
+    else:
+        write_fleet_inventory(ctx, ctx.regions())
+    push_inventory(ctx)
+
+
+def cmd_status(ctx):
+    plans = {p["id"]: p for p in ctx.plans()}
+    rows = [("probe", v) for v in list_vms(ctx.api, ctx.args.tag)]
+    rows += [("controller", v) for v in list_vms(ctx.api, CONTROLLER_TAG)]
+    if not rows:
+        ctx.say("No Pingmesh VMs found (tags: %s, %s)." % (ctx.args.tag, CONTROLLER_TAG))
+        return
+    total = 0.0
+    ctx.say(f"{'role':11}{'metro':6}{'status':10}{'plan':20}{'ipv4':17}ipv6")
+    for role, v in sorted(rows, key=lambda r: (r[0] != "controller", r[1].region)):
+        if v.plan in plans:
+            total += plan_price(plans[v.plan], v.region)
+        ctx.say(f"{role:11}{v.region:6}{v.status:10}{v.plan:20}{v.ipv4 or '-':17}{v.ipv6 or '-'}")
+    ctx.say(f"\n{len(rows)} VM(s), about ${total:.2f}/month at list prices")
+
+
+def cmd_controllers(ctx):
+    a = ctx.args
+    metros = split_list(a.metro) or DEFAULT_CONTROLLER_METROS
+    if len(set(metros)) != len(metros):
+        raise Fatal("a Controller Metro is listed twice")
+    admin = [norm_cidr(c) for c in split_list(a.admin_cidr)]
+    allowed_hosts = [norm_allowed_host(h) for h in split_list(a.allowed_host)]
+    if not admin:
+        raise Fatal(
+            "--admin-cidr is required: the address(es) you will SSH and browse from "
+            "(e.g. $(curl -s ifconfig.me)/32). The Controllers' firewall admits only these; "
+            "without yours you would lock yourself out."
+        )
+    regions, plans = ctx.regions(), ctx.plans()
+    by_id = {r["id"]: r for r in regions}
+    for m in metros:
+        if m not in by_id:
+            raise Fatal(f"unknown Metro {m!r}")
+    have = {v.region: v for v in list_vms(ctx.api, CONTROLLER_TAG)}
+    todo = []
+    for m in metros:
+        if m in have:
+            continue
+        p = choose_plan(plans, m, a.controller_plan, CONTROLLER_MIN_VCPU, CONTROLLER_MIN_RAM_MB)
+        if not p:
+            raise Fatal(f"no shared-CPU plan with {CONTROLLER_MIN_VCPU}+ vCPU and "
+                        f"{CONTROLLER_MIN_RAM_MB // 1024} GB RAM is available in {m}; pick another "
+                        "Metro or pass --controller-plan")
+        todo.append((m, p))
+    ctx.say(f"Controllers: {', '.join(metros)} (the first, {metros[0]}, is the Primary)")
+    for m, p in todo:
+        ctx.say(f"  create {m:5} {p['id']:20} ${plan_price(p, m):.2f}/mo")
+    if not todo:
+        ctx.say("  both already exist")
+    if a.dry_run:
+        ctx.say("Dry run: nothing created.")
+        return
+    if todo:
+        keys = read_pubkeys(a.admin_key or []) if a.admin_key else None
+        if not keys:
+            default = os.path.join(ctx.out, "keys", "id_ed25519.pub")
+            raise Fatal(
+                "no operator SSH key: pass --admin-key FILE.pub (e.g. ~/.ssh/id_ed25519.pub), "
+                "the key you will log in to the Controllers with"
+                + (f" ({default} is the Controllers' own key, not yours)" if os.path.exists(default) else "")
+            )
+        if not ctx.confirm(f"Create {len(todo)} Controller VM(s) in your Vultr account?"):
+            raise Fatal("cancelled")
+        key_ids = ensure_vultr_keys(ctx.api, keys, ctx.say)
+        os_id, ud = ctx.os_id(), cloud_init(keys, probe=False)
+        for m, p in todo:
+            vm = create_vm(ctx.api, region=m, plan=p["id"], os_id=os_id,
+                           label=f"{CONTROLLER_TAG}-{m}", tag=CONTROLLER_TAG,
+                           user_data=ud, key_ids=key_ids)
+            have[m] = vm
+            ctx.say(f"  created {m} ({vm.id})")
+    labels = {v.id: m for m, v in have.items() if m in metros}
+    if labels and not a.dry_run:
+        ctx.say("Waiting for the VMs to come up ...")
+        wait_for(ctx.api, CONTROLLER_TAG, labels, a.timeout, sleep=ctx.api.sleep, out=ctx.stdout)
+    vms = {v.region: v for v in list_vms(ctx.api, CONTROLLER_TAG) if v.region in metros}
+    if set(vms) != set(metros) or not all(v.up for v in vms.values()):
+        raise Fatal("a Controller VM has no address yet; re-run this command in a minute")
+    ips = []
+    for m in metros:
+        ips += [x for x in (vms[m].ipv4, vms[m].ipv6) if x]
+    for i, m in enumerate(metros):
+        d = os.path.join(ctx.out, "controllers", m)
+        os.makedirs(d, exist_ok=True)
+        files = {
+            "controller.toml": controller_toml(i == 0, ips, admin, allowed_hosts),
+            "controller.nft": controller_nft(admin),
+            "address": vms[m].ipv4 + "\n",
+        }
+        for name, text in files.items():
+            with open(os.path.join(d, name), "w") as f:
+                f.write(text)
+    ctx.say(f"\nWrote {ctx.out}/controllers/<metro>/ (controller.toml, controller.nft, address):")
+    for m in metros:
+        ctx.say(f"  {m}: {vms[m].ipv4}  {vms[m].ipv6 or ''}")
+    ctx.say("\nNext, for each Controller (Primary first):")
+    for m in metros:
+        ctx.say(f"  deploy/install-controller.sh {ctx.out} {m}")
+
+
+def cmd_down(ctx):
+    a = ctx.args
+    regions = ctx.regions()
+    targets = []
+    if a.controllers:
+        targets += [("controller", v) for v in list_vms(ctx.api, CONTROLLER_TAG)]
+    wanted = set(pick_regions(regions, use_global=a.use_global, metros=split_list(a.metro),
+                              continents=split_list(a.continent), exclude=split_list(a.exclude)))
+    if not (a.controllers or wanted):
+        raise Fatal("say what to delete: --metro ID, --continent NAME, --global, or --controllers")
+    targets += [("probe", v) for v in list_vms(ctx.api, a.tag) if v.region in wanted]
+    if not targets:
+        ctx.say("Nothing to delete.")
+        return
+    for role, v in targets:
+        ctx.say(f"  delete {role:10} {v.region:5} {v.id} {v.ipv4 or ''}")
+    if a.dry_run:
+        ctx.say("Dry run: nothing deleted.")
+        return
+    if not ctx.args.yes:
+        if not ctx.stdin.isatty():
+            raise Fatal("refusing to delete without confirmation; pass --yes")
+        print(f"Type 'delete {len(targets)}' to delete these {len(targets)} VM(s): ",
+              end="", file=ctx.stdout, flush=True)
+        if ctx.stdin.readline().strip() != f"delete {len(targets)}":
+            raise Fatal("cancelled")
+    for role, v in targets:
+        ctx.api.request("DELETE", f"/instances/{urllib.parse.quote(v.id, safe='')}")
+        ctx.say(f"  deleted {v.region} ({v.id})")
+    gone = [v.region for role, v in targets if role == "probe"]
+    if gone and os.path.exists(ctx.inventory_path):
+        n = write_inventory(ctx.inventory_path, {}, remove=gone)
+        ctx.say(f"Removed them from {ctx.inventory_path} ({n} Metros left). "
+                "Push it to the Controllers to take them out of the Mesh.")
+
+
+def cmd_user_data(ctx):
+    """For creating VMs by hand in the Vultr portal: the cloud-init to paste."""
+    role = ctx.args.role
+    ctx.say(cloud_init(ctx.keys(role), probe=(role == "probe")), )
+
+
+# --------------------------------------------------------------------------
+# Command line
+# --------------------------------------------------------------------------
+
+
+def build_parser():
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--out", default=os.environ.get("PINGMESH_DEPLOY_DIR", DEFAULT_OUT),
+                        help=f"where keys, inventory.csv and Controller files live (default ./{DEFAULT_OUT})")
+    common.add_argument("--tag", default=PROBE_TAG, help="tag on Probe VMs (default %(default)s)")
+    common.add_argument("--api-url", default=os.environ.get("VULTR_API_URL", API_URL), help=argparse.SUPPRESS)
+    common.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
+    common.add_argument("--dry-run", action="store_true", help="show what would change; change nothing")
+    common.add_argument("--no-push", action="store_true",
+                        help="do not copy inventory.csv to the installed Controllers afterwards")
+    common.add_argument("--ssh-identity", metavar="FILE",
+                        help="the private key YOU log in to the Controllers with, for that push")
+    common.add_argument("--timeout", type=int, default=300, help="seconds to wait for VMs (default %(default)s)")
+
+    keys = argparse.ArgumentParser(add_help=False)
+    keys.add_argument("--controller-key", action="append", metavar="FILE.pub",
+                      help="the Controllers' public key, installed on Probes "
+                           "(default: <out>/keys/id_ed25519.pub from `keygen`)")
+    keys.add_argument("--admin-key", action="append", metavar="FILE.pub",
+                      help="an operator's public key, installed on every VM (repeatable)")
+    keys.add_argument("--os-id", type=int, help=f"Vultr OS id (default: {DEFAULT_OS_NAME})")
+
+    sel = argparse.ArgumentParser(add_help=False)
+    g = sel.add_argument_group("which Metros")
+    g.add_argument("--global", dest="use_global", action="store_true", help="every public Vultr Metro")
+    g.add_argument("--continent", action="append", metavar="NAME", help="every Metro on a continent (repeatable)")
+    g.add_argument("--metro", action="append", metavar="ID[,ID]", help="specific Metros, e.g. ewr,fra (repeatable)")
+    g.add_argument("--exclude", action="append", metavar="ID[,ID]", help="leave these out")
+    g.add_argument("-i", "--interactive", action="store_true", help="pick Metros from a numbered list")
+
+    p = argparse.ArgumentParser(
+        prog="pingmesh-vultr",
+        description="Provision Pingmesh Probe and Controller VMs on Vultr. Needs VULTR_API_KEY.",
+        epilog="README.md walks through the whole install.",
+    )
+    sub = p.add_subparsers(dest="command", required=True, metavar="COMMAND")
+
+    s = sub.add_parser("keygen", parents=[common], help="generate the Controllers' SSH key pair")
+    s.add_argument("--force", action="store_true", help="replace an existing key")
+    s.set_defaults(fn=cmd_keygen, needs_key=False)
+
+    s = sub.add_parser("regions", parents=[common], help="list public Metros with the plan and price used")
+    s.set_defaults(fn=cmd_regions, needs_key=False)
+
+    s = sub.add_parser("controllers", parents=[common, keys], help="create the two Controller VMs")
+    s.add_argument("--metro", action="append", metavar="ID[,ID]",
+                   help="Controller Metros, the first is the Primary (default: ewr,fra)")
+    s.add_argument("--admin-cidr", action="append", metavar="CIDR",
+                   help="address range allowed to SSH and browse the UI (repeatable, required)")
+    s.add_argument("--allowed-host", action="append", metavar="NAME",
+                   help="DNS name the UI is reached under, trusted in Host for mutating requests "
+                        "(repeatable; bare host name, no scheme or port)")
+    s.add_argument("--controller-plan", metavar="PLAN",
+                   help=f"pin the plan (default: cheapest shared-CPU plan with {CONTROLLER_MIN_VCPU}+ vCPU, "
+                        f"{CONTROLLER_MIN_RAM_MB // 1024} GB RAM)")
+    s.set_defaults(fn=cmd_controllers, needs_key=True)
+
+    for name, h in (("up", "create Probe VMs for the chosen Metros (only the missing ones)"),
+                    ("plan", "same as `up --dry-run`")):
+        s = sub.add_parser(name, parents=[common, keys, sel], help=h)
+        s.add_argument("--plan", action="append", metavar="[METRO=]PLAN",
+                       help="pin a plan, for one Metro or (without METRO=) all; default: cheapest shared-CPU IPv4 plan")
+        s.add_argument("--min-ram", type=int, metavar="MB", help=f"smallest memory a Probe plan may have (default {PROBE_MIN_RAM_MB}: Ubuntu 24.04 needs it)")
+        s.set_defaults(fn=cmd_up, needs_key=True, force_dry=(name == "plan"))
+
+    s = sub.add_parser("status", parents=[common], help="list the Pingmesh VMs in your account")
+    s.set_defaults(fn=cmd_status, needs_key=True)
+
+    s = sub.add_parser("inventory", parents=[common],
+                       help="(re)write inventory.csv from Vultr, or edit it for hand-made VMs")
+    s.add_argument("--add", action="append", metavar="METRO=IPV4[+IPV6]", help="add a hand-made VM (no API needed)")
+    s.add_argument("--remove", action="append", metavar="METRO", help="drop a row (no API needed)")
+    s.set_defaults(fn=cmd_inventory, needs_key=True)
+
+    s = sub.add_parser("push", parents=[common],
+                       help="copy inventory.csv to the installed Controllers (up and inventory do this)")
+    s.set_defaults(fn=cmd_push)
+    s = sub.add_parser("down", parents=[common, sel], help="delete Probe VMs (and Controllers with --controllers)")
+    s.add_argument("--controllers", action="store_true", help="also delete the Controller VMs")
+    s.set_defaults(fn=cmd_down, needs_key=True)
+
+    s = sub.add_parser("user-data", parents=[common, keys],
+                       help="print the cloud-init to paste when creating VMs by hand in the Vultr portal")
+    s.add_argument("--role", choices=["probe", "controller"], default="probe")
+    s.set_defaults(fn=cmd_user_data, needs_key=False)
+    return p
+
+
+def main(argv=None, env=None, stdin=sys.stdin, stdout=sys.stdout, sleep=time.sleep, run=subprocess.run):
+    env = os.environ if env is None else env
+    args = build_parser().parse_args(argv)
+    if getattr(args, "force_dry", False):
+        args.dry_run = True
+    manual = args.command == "inventory" and (args.add or args.remove)
+    try:
+        key = env.get("VULTR_API_KEY") or None
+        if getattr(args, "needs_key", False) and not manual and not key:
+            raise Fatal("VULTR_API_KEY is not set: create a key under Account > API in the Vultr "
+                        "portal, allow this machine's IP there, then `export VULTR_API_KEY=...`")
+        ctx = Ctx(args, Api(args.api_url, key, sleep=sleep), stdin, stdout, run)
+        args.fn(ctx)
+        return 0
+    except Fatal as e:
+        print(f"pingmesh-vultr: {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\ninterrupted", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
